@@ -111,13 +111,18 @@
       joy: [12, 82],
     };
     const JOY_MODES = ['buttons', 'joystick', 'hybrid'];
-    let layout = { scale: 100, mode: 'buttons', pos: {} };
+    const KEY_NAMES = {
+      escape: '菜单', swap: '换武', p: '暂停', w: '跳', s: '铲',
+      a: '左', d: '右', f: '防', l: '技', k: '重', j: '攻', joy: '摇杆',
+    };
+    let layout = { scale: 100, mode: 'buttons', pos: {}, size: {} };
     try {
       const saved = JSON.parse(localStorage.getItem(STORE_KEY) || 'null');
       if (saved && typeof saved === 'object') {
         layout.scale = clamp(Number(saved.scale) || 100, 70, 150);
         if (JOY_MODES.indexOf(saved.mode) >= 0) layout.mode = saved.mode;
         if (saved.pos && typeof saved.pos === 'object') layout.pos = saved.pos;
+        if (saved.size && typeof saved.size === 'object') layout.size = saved.size;
       }
     } catch (_) {}
     function saveLayout() {
@@ -148,23 +153,60 @@
     const valEl = document.getElementById('tcScaleVal');
     const setScale = document.getElementById('setScale');
     const setScaleVal = document.getElementById('setScaleVal');
+    const setSize = document.getElementById('setSize');
+    const setSizeVal = document.getElementById('setSizeVal');
+    const tcSize = document.getElementById('tcSize');
+    const tcSizeVal = document.getElementById('tcSizeVal');
+    const selName = document.getElementById('setSelName');
+    const selTip = document.getElementById('tcSelTip');
+    // 单键大小：每个按钮 / 摇杆独立的倍率（60%~160%），与整体缩放相乘
+    function sizeOf(key) { return clamp(Number(layout.size[key]) || 100, 60, 160); }
     function applyLayout() {
       touchControls.style.setProperty('--tc-scale', String(layout.scale / 100));
       if (settingsPreview) settingsPreview.style.setProperty('--tc-scale', String(layout.scale / 100));
       allBtns.forEach(btn => {
-        const p = layout.pos[btn.dataset.touch] || DEFAULT_POS[btn.dataset.touch] || [50, 50];
+        const key = btn.dataset.touch;
+        const p = layout.pos[key] || DEFAULT_POS[key] || [50, 50];
         btn.style.setProperty('--x', p[0] + '%');
         btn.style.setProperty('--y', p[1] + '%');
+        btn.style.setProperty('--tc-k', String(sizeOf(key) / 100));
       });
       allJoys.forEach(j => {
         const p = layout.pos.joy || DEFAULT_POS.joy;
         j.style.setProperty('--x', p[0] + '%');
         j.style.setProperty('--y', p[1] + '%');
+        j.style.setProperty('--tc-k', String(sizeOf('joy') / 100));
       });
       if (slider) slider.value = String(layout.scale);
       if (valEl) valEl.textContent = layout.scale + '%';
       if (setScale) setScale.value = String(layout.scale);
       if (setScaleVal) setScaleVal.textContent = layout.scale + '%';
+    }
+    // 选中某个按钮后才能调它的单键大小（设置页预览与战斗内编辑共用）
+    let selectedKey = null;
+    function selectKey(key) {
+      selectedKey = key || null;
+      allBtns.forEach(b => b.classList.toggle('selected', !!key && b.dataset.touch === key));
+      allJoys.forEach(j => j.classList.toggle('selected', key === 'joy'));
+      const v = key ? sizeOf(key) : 100;
+      if (setSize) setSize.value = String(v);
+      if (tcSize) tcSize.value = String(v);
+      if (setSizeVal) setSizeVal.textContent = v + '%';
+      if (tcSizeVal) tcSizeVal.textContent = v + '%';
+      const nm = key ? (KEY_NAMES[key] || key) : '未选中';
+      if (selName) selName.textContent = nm;
+      if (selTip) selTip.textContent = key ? '正在调：' + nm + ' 的单键大小' : '点一下按钮选中它，再调单键大小';
+    }
+    function onSize(v) {
+      if (!selectedKey) return;
+      const val = clamp(Number(v) || 100, 60, 160);
+      layout.size[selectedKey] = val;
+      applyLayout();
+      saveLayout();
+      if (setSize && Number(setSize.value) !== val) setSize.value = String(val);
+      if (tcSize && Number(tcSize.value) !== val) tcSize.value = String(val);
+      if (setSizeVal) setSizeVal.textContent = val + '%';
+      if (tcSizeVal) tcSizeVal.textContent = val + '%';
     }
     function applyMode() {
       [touchControls, settingsPreview].forEach(el => {
@@ -178,6 +220,7 @@
     }
     applyLayout();
     applyMode();
+    selectKey(null);
 
     // 编辑模式：战斗中齿轮快捷调整；设置页里拖动预览按钮也能改位置
     const editBtn = document.getElementById('tcEditBtn');
@@ -201,11 +244,14 @@
     }
     if (slider) slider.addEventListener('input', () => onScale(slider.value));
     if (setScale) setScale.addEventListener('input', () => onScale(setScale.value));
+    if (setSize) setSize.addEventListener('input', () => onSize(setSize.value));
+    if (tcSize) tcSize.addEventListener('input', () => onSize(tcSize.value));
     function resetLayout() {
-      layout = { scale: 100, mode: 'buttons', pos: {} };
+      layout = { scale: 100, mode: 'buttons', pos: {}, size: {} };
       keys['a'] = keys['d'] = false;
       applyLayout();
       applyMode();
+      selectKey(null);
       saveLayout();
     }
     const modePicks = document.getElementById('tcModePicks');
@@ -248,12 +294,14 @@
           try { btn.setPointerCapture(e.pointerId); } catch (_) {}
         }
         if (editingNow()) {
+          selectKey(key);
           dragging = { btn, key, id: e.pointerId };
           btn.classList.add('dragging');
           return;
         }
         btn.classList.add('down');
         initAudio();
+        if (navigator.vibrate) { try { navigator.vibrate(8); } catch (_) {} }
         if (key === 'swap') {
           // 换武器：循环切到下一把，写成对应的数字键由原有输入逻辑消费
           if (player && !player.fixedWeapon) {
@@ -307,9 +355,11 @@
           try { j.setPointerCapture(e.pointerId); } catch (_) {}
         }
         if (isPreview || touchControls.classList.contains('editing')) {
+          selectKey('joy');
           jd = { id: e.pointerId, type: 'move' };
           j.classList.add('dragging');
         } else {
+          if (navigator.vibrate) { try { navigator.vibrate(8); } catch (_) {} }
           jd = { id: e.pointerId, type: 'axis', x: e.clientX, dirs: [] };
         }
       });
@@ -584,7 +634,7 @@
       strike: { lean: 16, fa: 96, fb: 10, ba: 88, bb: 14, fl: -14, fk: 12, bl: 20, bk: 12 },
     },
     {
-      id: 'plasma', name: '等离子炮', tag: '爆破', damage: 21, range: 660, speed: .6, type: 'projectile', knock: 430, color: '#dc2626',
+      id: 'plasma', name: '等离子炮', tag: '爆破', damage: 21, range: 660, speed: .66, type: 'projectile', knock: 360, color: '#dc2626',
       skill: { name: '等离子连发', cd: 11, desc: '连续三发能量弹' },
       projSpeed: 730, projGravity: 0,
       wind: { lean: -9, fa: 56, fb: 16, ba: 44, bb: 24, fl: 14, fk: 12, bl: -10, bk: 8 },
@@ -926,6 +976,8 @@
     boss:   { title: 'BOSS 战', desc: '单挑双持首领 · 一场定胜负', fixedWeapon: true, boss: true },
   };
   let gameMode = 'mixed';
+  // 训练场（按键测试）：真实战斗场景，但没有 AI 敌人，只放一个不会还手的靶子
+  let training = false;
   // 普通对战配置的武器（索引），混合对战忽略；RANDOM_PICK 表示每局随机抽取一把
   const RANDOM_PICK = -1;
   let playerWeaponIdx = 1;
@@ -1010,10 +1062,13 @@
     WORLD_W = activeMap.w || 2000;   // 大地图更宽，镜头与边界都跟着变
     buildTerrain();
     // 每边至少留一人：整侧都是空位时自动把第 1 位补成 AI，否则这局无法开打
-    if (!allySlots.some(k => k !== 'none')) allySlots[0] = 'ai';
-    if (!enemySlots.some(k => k === 'ai')) enemySlots[0] = 'ai';
-    const nE = countKind(enemySlots, 'ai');
-    const fixed = MODES[gameMode].fixedWeapon;
+    if (!training) {
+      if (!allySlots.some(k => k !== 'none')) allySlots[0] = 'ai';
+      if (!enemySlots.some(k => k === 'ai')) enemySlots[0] = 'ai';
+    }
+    const nE = training ? 0 : countKind(enemySlots, 'ai');
+    // 训练场要能随手换武器：按混合对战的规则走，不锁武器
+    const fixed = !training && MODES[gameMode].fixedWeapon;
     const randomNotes = [];
 
     fighters = [];
@@ -1064,7 +1119,7 @@
     }
 
     for (let i = 0; i < 4; i++) {
-      if (enemySlots[i] !== 'ai') continue;
+      if (training || enemySlots[i] !== 'ai') continue;
       const e = new Fighter(enemySpawnX(i), ENEMY_COLORS[i], nE > 1 ? `敌人 ${i + 1}` : '敌人', false);
       e.team = 1; e.slot = i;
       e.spawnFlash = .45 + i * .06;
@@ -1082,6 +1137,18 @@
     }
     }
 
+    // 训练场：放一个不会还手的靶子，血量打空就回满，专门用来试按键、连招和武器手感
+    if (training) {
+      const d = new Fighter(enemySpawnX(0), '#b91c1c', '靶子', false);
+      d.team = 1; d.slot = 0; d.isDummy = true;
+      d.weapon = WEAPONS[0];
+      d.knockMult = .3;            // 靶子比较沉，不会被一下打飞
+      d.maxHp = 600; d.hp = 600;
+      d.spawnFlash = .45;
+      d.homeX = d.x;
+      enemies.push(d); fighters.push(d);
+    }
+
     snapCamera();
     projectiles.length = particles.length = rings.length = floaters.length = 0;
     // 多人入场：非玩家角色脚下留一圈冲击波，配合从 0.55 倍放大到原尺寸
@@ -1094,7 +1161,7 @@
     hitstop = 0; shake = 0; paused = false;
     roundResolved = false; roundWinner = null; roundEndT = 0;
     if (randomNotes.length) {
-      const cx = (HOME_X() + enemies[0].x) / 2;
+      const cx = enemies.length ? (HOME_X() + enemies[0].x) / 2 : HOME_X();
       floaters.push({ x: cx, y: 172, t: 0, dur: 2, text: `随机武器 · ${randomNotes.join('  ')}`, color: '#1e293b', big: true });
     }
     // 随机地图：开局提示本局抽到的场地（固定地图不再提示，避免每局重复刷屏）
@@ -1149,6 +1216,8 @@
     }
     f.comboStep = step; f.comboTimer = .95;
     f.atkCooldown = dur + .05;
+    // AI 用等离子炮时多留一点喘息：范围爆炸的压制力本来就高，连发会让对手没有反击窗口
+    if (w.id === 'plasma' && !f.isPlayer) f.atkCooldown += .4;
     f.state = 'attack';
     f.stats.swings++;
     SFX.swing(w.type);
@@ -1393,8 +1462,8 @@
         while (s.shots < 3 && s.t >= s.tick) {
           s.tick += .2; s.shots++;
           spawnPlasma(f, {
-            dmg: 15 * f.dmgMult, knock: 330, skill: true, life: 1.02,
-            speed: 780, vy: (s.shots - 2) * 30,
+            dmg: 20 * f.dmgMult, knock: 250, skill: true, life: 1.02,
+            speed: 780, vy: (s.shots - 2) * 30, explodeR: 98,
           });
         }
       }
@@ -1650,18 +1719,26 @@
         for (const p of projectiles) {
           if (!p.owner || p.owner.team === f.team) continue;
           const closing = (f.x - p.x) * Math.sign(p.vx);
+          const plasma = p.type === 'plasma';
+          // 等离子会爆炸，判定范围比弹体大得多：更早发现、纵向容差更宽
+          const reach = plasma ? 320 : (blade ? 210 : 100);
+          const vtol = plasma ? 130 : 66;
           // 收窄反应窗口：不再在子弹还远时就提前开滑铲
-          if (closing > 0 && closing < (blade ? 210 : 100) && Math.abs(p.y - (f.y - 60)) < 66) {
-            evade = 'slide'; source = p.skill ? 'skill' : 'shot'; shot = p; break;
+          if (closing > 0 && closing < reach && Math.abs(p.y - (f.y - 60)) < vtol) {
+            // 等离子弹贴地平飞，跳起来让它从脚下穿过去，比滑铲更稳
+            evade = plasma ? 'jump' : 'slide'; source = p.skill ? 'skill' : 'shot'; shot = p; break;
           }
         }
       }
+      const plasmaShot = !!shot && shot.type === 'plasma';
       // 普通射击只有低概率被读招；技能弹幕才值得认真闪避
       let chance = source === 'melee' ? Math.min(.72, .40 + (wave - 1) * .05)
         : source === 'skill' ? Math.min(.68, .34 + (wave - 1) * .05)
         : Math.min(.34, .12 + (wave - 1) * .025);
       // 手里有刀剑时愿意迎弹：光剑格挡便宜又安全，比滑铲更值得做
       if (shot && blade) chance = Math.max(chance, Math.min(.72, .42 + (wave - 1) * .05));
+      // 等离子弹爆炸范围大、硬吃就是半管血：AI 对它格外警惕
+      if (plasmaShot) chance = Math.max(chance, Math.min(.8, .55 + (wave - 1) * .04));
       // 双光剑对近战：双刃轮转几乎总能举起来迎击，比空手/长兵器主动得多
       if (source === 'melee' && saber) chance = Math.max(chance, .86);
       if (evade && Math.random() < chance) {
@@ -1670,6 +1747,8 @@
         // 持刀剑时面对来弹优先格挡：双光剑几乎必定举剑，其余刀剑也能挡但没弹反
         const missile = !!shot;
         if (missile && blade) blockChance = f.weapon.id === 'saber' ? .95 : .68;
+        // 等离子爆炸正面举盾能削到 22%：任何武器都值得一试，刀剑更稳
+        if (plasmaShot) blockChance = blade ? Math.max(blockChance, .8) : .45;
         // 双光剑近战对刀：举剑迎击是首选，不再有 55% 的上限
         if (!missile && saber) blockChance = .84;
         if (blockChance > 0 && Math.random() < blockChance && f.grounded) {
@@ -2019,7 +2098,14 @@
       f.vx *= Math.exp(-dt * 6);
     } else {
       if (f.hitstun <= 0 && f.stunT <= 0) {
-        if (f.isPlayer) handlePlayerInput(f, dt); else handleAI(f, dt);
+        if (f.isPlayer) handlePlayerInput(f, dt);
+        else if (f.isDummy) {
+          // 靶子不还手也不追人：只转向玩家，被打退后慢慢挪回原位
+          if (player) f.facing = player.x < f.x ? -1 : 1;
+          const back = clamp((f.homeX - f.x) * 3, -170, 170);
+          f.vx = lerp(f.vx, back, 1 - Math.exp(-dt * 6));
+        }
+        else handleAI(f, dt);
       }
       if (f.slideT > 0) {
         f.slideT -= dt;
@@ -2230,8 +2316,8 @@
       vx: dir * sp, vy: o.vy || 0, gravity: 0,
       dmg: o.dmg || f.weapon.damage * f.dmgMult, knock: o.knock || f.weapon.knock,
       heavy: true, owner: f, type: 'plasma', life: o.life || .98,
-      color: '#dc2626', skill: !!o.skill, burst: true,
-      explodeR: o.explodeR || 126, trail: 0, spin: 0,
+      color: '#dc2626', skill: !!o.skill, burst: !!o.skill,
+      explodeR: o.explodeR || 112, trail: 0, spin: 0,
     });
     sparks(f.x + dir * 62, f.y - 62, dir, 6, '#fca5a5');
     f.plasmaHeat = 1;
@@ -2262,12 +2348,15 @@
       if (d > R + 26) continue;
       // 距爆心 36px 内满伤，边缘衰减到 45%
       const falloff = clamp(1 - Math.max(0, d - 36) / (R + 26 - 36) * .55, .45, 1);
-      dealHit(p.owner, t, p.dmg * falloff, p.knock * (0.7 + .3 * falloff), true, p.x, p.y, true);
+      // 滑铲中的目标只吃一半爆炸伤害与击退：玩家和 AI 都因此有一个真正的躲避手段
+      const grazed = t.slideT > 0;
+      const k = p.knock * (0.7 + .3 * falloff) * (grazed ? .5 : 1);
+      dealHit(p.owner, t, p.dmg * falloff * (grazed ? .5 : 1), k, true, p.x, p.y, true);
       if (!t.dead) {
         // 覆盖 dealHit 按攻击者朝向的击退，改为从爆心向外推
         const dir = Math.sign(t.x - p.x) || p.owner.facing;
-        t.vx = dir * p.knock * (0.7 + .3 * falloff) * 0.9;
-        t.vy = Math.min(t.vy, -210);
+        t.vx = dir * k * 0.9;
+        t.vy = Math.min(t.vy, grazed ? -90 : -210);
       }
     }
   }
@@ -2384,6 +2473,15 @@
   // 击败判定：倒下一个不一定是本局结束（多敌人时清完才算赢）
   function onDefeat(attacker, target) {
     if (target.dead) return;
+    // 训练场：靶子打空就回满继续挨打，玩家也不会真正倒下（方便反复试按键与连招）
+    if (training && (target.isDummy || target.isPlayer)) {
+      target.hp = target.maxHp;
+      floaters.push({
+        x: target.x, y: target.y - 122, t: 0, dur: 1.1,
+        text: target.isDummy ? '靶子重置' : '训练场 · 已回满', color: '#0891b2', big: true,
+      });
+      return;
+    }
     if (attacker && attacker !== target) attacker.stats.kills++;
     target.dead = true; target.state = 'dead'; target.attack = null; target.skillState = null;
     target.respawnT = 1.7;
@@ -2858,6 +2956,21 @@
       ctx.fillStyle = f.enraged ? 'rgba(252,165,165,.3)' : 'rgba(248,113,113,.2)';
       ctx.beginPath(); ctx.ellipse(sx - 1, sh.y + .2, 4.4, 2.4, -.22, 0, Math.PI * 2); ctx.fill();
     }
+  }
+
+  // 训练场靶子：胸口画一个靶盘，头顶标「靶子」
+  function drawDummyBoard(f) {
+    const cx = f.x, cy = f.y - 60;
+    ctx.save();
+    [[27, '#ffffff'], [20, '#ef4444'], [13, '#ffffff'], [6, '#ef4444']].forEach(([r, col]) => {
+      ctx.fillStyle = col;
+      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
+    });
+    ctx.strokeStyle = 'rgba(15,23,42,.6)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(cx, cy, 27, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = '#0f172a'; ctx.font = '800 13px system-ui, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('靶子', cx, f.y - 138);
+    ctx.restore();
   }
 
   function drawFighter(f) {
@@ -4390,7 +4503,9 @@
     ctx.fillStyle = '#e0453c';
     ctx.fillText(String(score).padStart(5, '0'), W / 2, 62);
     ctx.font = '700 12px system-ui, sans-serif'; ctx.fillStyle = '#64748b';
-    ctx.fillText(MODES[gameMode].boss
+    ctx.fillText(training
+      ? `训练场 · ${activeMap.name} · 靶子不会还手`
+      : MODES[gameMode].boss
       ? `${MODES[gameMode].title} · ${activeMap.name} · ${activeMap.tag}`
       : `${MODES[gameMode].title} · 第 ${wave} 局 · ${activeMap.name} · ${activeMap.tag}`, W / 2, 84);
 
@@ -4403,7 +4518,7 @@
     } else {
     // 武器栏（每格底部显示该武器技能的充能进度）
     // 普通对战只显示玩家配置并锁定的那一把，混合对战显示全部武器
-    const fixed = MODES[gameMode].fixedWeapon;
+    const fixed = !training && MODES[gameMode].fixedWeapon;
     // 普通对战只显示本局实际装备的那一把（随机配置时显示本局抽到的手牌）
     const shownWeapons = fixed ? [player.weapon] : WEAPONS;
     const bw = shownWeapons.length >= 8 ? 104 : 112, gap = 8, total = shownWeapons.length * bw + (shownWeapons.length - 1) * gap;
@@ -4534,6 +4649,7 @@
     // 按脚底 y 排序：站在平台上的画在后面，地面上的画在前面，遮挡关系才自然
     const drawList = fighters.slice().sort((a, b) => a.y - b.y);
     for (const f of drawList) drawFighter(f);
+    for (const f of fighters) if (f.isDummy) drawDummyBoard(f);
     for (const f of fighters) if (!f.isPlayer) drawOverheadHp(f);
     drawEffects();
     drawFloaters();
@@ -4551,6 +4667,7 @@
   }
 
   function startGame() {
+    training = false;
     resetGame();
     gameState = 'playing';
     SFX.ui('start');
@@ -4561,9 +4678,30 @@
     initAudio();
   }
 
+  // 训练场（按键测试）：真实战斗场景，没有 AI 敌人，只有一个不会还手的靶子
+  function startTraining() {
+    training = true;
+    gameMode = 'normal';
+    resetGame();
+    gameState = 'playing';
+    SFX.ui('start');
+    ['menuScreen', 'startScreen', 'configScreen', 'overScreen', 'settingsScreen'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.classList.add('hidden');
+    });
+    initAudio();
+    if (player) {
+      floaters.push({
+        x: cam.x, y: 196, t: 0, dur: 2.8,
+        text: '训练场 · 靶子不会还手 · 按菜单键返回', color: '#1e293b', big: true,
+      });
+    }
+  }
+
   // 选择模式：混合直接进准备页，普通进武器配置页
   function chooseMode(mode) {
     if (!MODES[mode]) return;
+    training = false;
     gameMode = mode;
     renderMapPicks();
     renderRosterConfig();
@@ -4598,6 +4736,7 @@
   }
 
   function showMenu() {
+    training = false;
     gameState = 'menu';
     paused = false;
     document.getElementById('menuScreen').classList.remove('hidden');
@@ -4738,6 +4877,11 @@
 
   document.querySelectorAll('.mode').forEach(el => {
     el.addEventListener('click', () => chooseMode(el.dataset.mode));
+  });
+  // 训练场入口：主菜单与按键设置页各一个
+  ['padTestBtn', 'setTestBtn'].forEach(id => {
+    const b = document.getElementById(id);
+    if (b) b.addEventListener('click', e => { e.preventDefault(); startTraining(); });
   });
   document.querySelectorAll('#configScreen .config-head').forEach(head => {
     head.addEventListener('click', () => {

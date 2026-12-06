@@ -4,6 +4,12 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>火柴人格斗 · STICK DUEL</title>
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#101827">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="icon" type="image/svg+xml" href="icon.svg">
+<link rel="apple-touch-icon" href="icon-192.png">
 <style>
   :root {
     --ink: #101827;
@@ -503,8 +509,11 @@
   .tc-btn {
     position:absolute; left:var(--x,50%); top:var(--y,50%); transform:translate(-50%,-50%);
     pointer-events:auto;
-    width:calc(var(--base-size,58px) * var(--tc-scale));
-    height:calc(var(--base-size,58px) * var(--tc-scale));
+    /* 全局 button 的左右内边距会把最小宽度撑到 62px，按键就被压成椭圆：这里必须清零 */
+    padding:0; min-width:0;
+    width:calc(var(--base-size,58px) * var(--tc-scale) * var(--tc-k,1));
+    height:calc(var(--base-size,58px) * var(--tc-scale) * var(--tc-k,1));
+    overflow:hidden;
     -webkit-tap-highlight-color: transparent; touch-action:none;
     user-select:none; -webkit-user-select:none;
     border-radius:50%; border:1px solid rgba(255,255,255,.55);
@@ -514,10 +523,31 @@
     box-shadow:0 6px 18px rgba(15,23,42,.28), inset 0 1px 0 rgba(255,255,255,.2);
     backdrop-filter:blur(6px); -webkit-backdrop-filter:blur(6px);
   }
-  .tc-btn .ti { width:calc(28px * var(--tc-scale)); height:calc(28px * var(--tc-scale)); display:block; flex:0 0 auto; }
-  .tc-btn .tl { font-size:calc(10px * var(--tc-scale)); line-height:1; font-weight:800; letter-spacing:.5px; }
+  .tc-btn .ti { width:calc(28px * var(--tc-scale) * var(--tc-k,1)); height:calc(28px * var(--tc-scale) * var(--tc-k,1)); display:block; flex:0 0 auto; }
+  .tc-btn .tl { font-size:calc(10px * var(--tc-scale) * var(--tc-k,1)); line-height:1; font-weight:800; letter-spacing:.5px; }
   .tc-btn.tc-sm { --base-size:46px; }
-  .tc-btn.down { background:rgba(224,69,60,.85); border-color:rgba(255,255,255,.8); transform:translate(-50%,-50%) scale(.94); }
+  /* 分组配色：移动青、战斗红、系统灰；主按键更大，拇指更好按 */
+  .tc-btn[data-touch="a"], .tc-btn[data-touch="d"], .tc-btn[data-touch="w"], .tc-btn[data-touch="s"] { border-color:rgba(103,232,249,.78); }
+  .tc-btn[data-touch="j"], .tc-btn[data-touch="k"], .tc-btn[data-touch="f"], .tc-btn[data-touch="l"] { border-color:rgba(252,165,165,.78); }
+  .tc-btn[data-touch="a"] .tl, .tc-btn[data-touch="d"] .tl, .tc-btn[data-touch="w"] .tl, .tc-btn[data-touch="s"] .tl { color:#a5f3fc; }
+  .tc-btn[data-touch="j"] .tl, .tc-btn[data-touch="k"] .tl, .tc-btn[data-touch="f"] .tl, .tc-btn[data-touch="l"] .tl { color:#fecaca; }
+  .tc-btn[data-touch="j"] { --base-size:66px; }
+  .tc-btn[data-touch="k"] { --base-size:60px; }
+  /* 按下时的波纹扩散，给手指一个明确的「按到了」反馈 */
+  .tc-btn::after {
+    content:''; position:absolute; inset:0; border-radius:50%; pointer-events:none;
+    border:2px solid rgba(255,255,255,.9); opacity:0;
+  }
+  .tc-btn.down::after { animation:tcRipple .42s ease-out; }
+  @keyframes tcRipple {
+    from { opacity:.9; transform:scale(.65); }
+    to { opacity:0; transform:scale(1.4); }
+  }
+  .tc-btn.down {
+    background:rgba(224,69,60,.9); border-color:rgba(255,255,255,.85);
+    transform:translate(-50%,-50%) scale(.94);
+    box-shadow:0 0 0 4px rgba(224,69,60,.28), 0 6px 18px rgba(15,23,42,.28);
+  }
   /* 覆盖全局 button:hover 的位移，避免虚拟按键悬停时跳位 */
   .tc-btn:hover, .tc-btn:active {
     transform:translate(-50%,-50%);
@@ -526,15 +556,20 @@
   }
   .tc-btn.down:hover, .tc-btn.down:active {
     transform:translate(-50%,-50%) scale(.94);
-    background:rgba(224,69,60,.85);
-    border-color:rgba(255,255,255,.8);
+    background:rgba(224,69,60,.9);
+    border-color:rgba(255,255,255,.85);
   }
   .touch-controls.editing .tc-btn { outline:1px dashed rgba(255,255,255,.65); }
   .tc-btn.dragging { z-index:9; background:rgba(8,145,178,.9); outline:2px dashed #fff; }
+  /* 设置页 / 编辑模式下被选中的按键（用于调单键大小） */
+  .touch-controls .tc-btn.selected, .settings-preview .tc-btn.selected,
+  .touch-controls .tc-joystick.selected, .settings-preview .tc-joystick.selected {
+    outline:2px solid #38bdf8; outline-offset:2px;
+  }
   /* 虚拟摇杆：水平轴控制左右，位置同样可调 */
   .tc-joystick {
     position:absolute; left:var(--x,17%); top:var(--y,83%); transform:translate(-50%,-50%);
-    width:calc(88px * var(--tc-scale)); height:calc(88px * var(--tc-scale));
+    width:calc(88px * var(--tc-scale) * var(--tc-k,1)); height:calc(88px * var(--tc-scale) * var(--tc-k,1));
     border-radius:50%; display:none; place-items:center; pointer-events:auto; touch-action:none;
     background:rgba(15,23,42,.38); border:1px solid rgba(255,255,255,.38);
     box-shadow:inset 0 0 0 1px rgba(255,255,255,.08), 0 6px 18px rgba(15,23,42,.28);
@@ -590,6 +625,8 @@
   #settingsBtn:hover { background:#fff; color:var(--red); transform:translateY(-1px); }
   .settings-preview {
     position:relative; width:min(560px,96%); aspect-ratio:16/9;
+    /* 覆盖层是 flex 列容器：不禁止收缩的话预览区会被压扁，按钮被裁掉一半 */
+    flex:0 0 auto;
     border-radius:14px; border:1px solid var(--line); overflow:hidden;
     background:linear-gradient(180deg,#eef2f8,#dde5f0); --tc-scale:1;
   }
@@ -601,6 +638,17 @@
   .settings-preview .tc-btn { outline:1px dashed rgba(255,255,255,.7); }
   .settings-preview .tc-btn.dragging { outline:2px dashed #fff; }
   .settings-row { display:flex; align-items:center; gap:10px; width:min(560px,96%); font-size:12.5px; color:var(--muted); }
+  .settings-row.settings-sel { font-size:11.5px; line-height:1.6; flex-wrap:wrap; }
+  .settings-row.settings-sel b { color:var(--ink); }
+  .settings-row.settings-sel span { color:var(--faint); }
+  .menu-actions { display:flex; gap:10px; flex-wrap:wrap; justify-content:center; }
+  #padTestBtn {
+    display:inline-flex; align-items:center; justify-content:center;
+    padding:8px 18px; border-radius:9px; font-size:12.5px; letter-spacing:1px;
+    color:#334155; background:rgba(255,255,255,.9); border:1px solid var(--line);
+    box-shadow:0 6px 16px -10px rgba(16,32,56,.35);
+  }
+  #padTestBtn:hover { background:#fff; color:var(--red); transform:translateY(-1px); }
   .settings-row input[type=range] { flex:1; min-width:0; }
   .mode-picks { display:flex; gap:6px; }
   .mode-picks button {
@@ -761,7 +809,10 @@
         </button>
       </div>
       <div class="hint">选择一个模式开始 · 战斗中按 Esc 可返回这里</div>
-      <button class="back" id="settingsBtn">按键设置</button>
+      <div class="menu-actions">
+        <button class="back" id="settingsBtn">按键设置</button>
+        <button class="back" id="padTestBtn">训练场（按键测试）</button>
+      </div>
     </div>
 
     <div class="overlay hidden" id="settingsScreen">
@@ -770,7 +821,10 @@
       <div class="settings-preview" id="settingsPreview"></div>
       <div class="settings-row"><span>操作模式</span><div class="mode-picks" id="tcModePicks"><button type="button" data-joy-mode="buttons">按键</button><button type="button" data-joy-mode="joystick">摇杆</button><button type="button" data-joy-mode="hybrid">混合</button></div></div>
       <div class="settings-row"><span>按键大小</span><input type="range" id="setScale" min="70" max="150" step="5" value="100"><span id="setScaleVal">100%</span></div>
+      <div class="settings-row"><span>单键大小</span><input type="range" id="setSize" min="60" max="160" step="5" value="100"><span id="setSizeVal">100%</span></div>
+      <div class="settings-row settings-sel">当前选中：<b id="setSelName">未选中</b>　<span>先在预览里点一下某个按钮或摇杆，再拖滑块改它的大小</span></div>
       <button id="setResetBtn">恢复默认</button>
+      <button id="setTestBtn">进入训练场（按键测试）</button>
       <button class="back" id="setBackBtn">← 返回主菜单</button>
       <div class="hint">选择操作模式（按键 / 摇杆 / 混合），拖动预览中的按钮或摇杆改位置，滑块调整大小；设置自动保存并在战斗中生效。战斗中也可点右上角齿轮快速调整。</div>
     </div>
@@ -928,6 +982,8 @@
         <div class="tce-title">自定义按键</div>
         <div class="tce-tip">拖动按钮改位置</div>
         <div class="tce-row"><span>大小</span><input type="range" id="tcScale" min="70" max="150" step="5" value="100"><span id="tcScaleVal">100%</span></div>
+        <div class="tce-row"><span>单键</span><input type="range" id="tcSize" min="60" max="160" step="5" value="100"><span id="tcSizeVal">100%</span></div>
+        <div class="tce-tip" id="tcSelTip">点一下按钮选中它，再调单键大小</div>
         <div class="tce-actions"><button type="button" id="tcReset">恢复默认</button><button type="button" id="tcDone">完成</button></div>
       </div>
     </div>
