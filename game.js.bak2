@@ -1,0 +1,4276 @@
+/* 火柴人格斗 · STICK DUEL
+   程序化骨骼动画 + 多武器 + 连招 + AI 对战 */
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const W = 1280, H = 720;
+  // 世界宽度：随地图变化（普通场地 2000，旷野这类大地图更宽）
+  let WORLD_W = 2000;
+  const CAM_MARGIN = 190;           // 两人与画面左右边缘的最小留白（世界像素）
+  const CAM_NEAR_W = 1150;          // 贴身时视野的最小世界宽度（会略微推近）
+  let GROUND = 588; // 当前地图的地面高度，回合开始时由地图配置写入
+  // 镜头：以两人中点为中心；距离拉开时自动缩小视野，保证双方同时在画面内
+  const cam = { x: WORLD_W / 2, y: 360, zoom: 1 };
+  function applyCamera() {
+    ctx.translate(W / 2, H / 2);
+    ctx.scale(cam.zoom, cam.zoom);
+    ctx.translate(-cam.x, -cam.y);
+  }
+  // 可见世界矩形，供背景与裁切使用
+  function viewRect() {
+    const hw = W / (2 * cam.zoom), hh = H / (2 * cam.zoom);
+    return { left: cam.x - hw, right: cam.x + hw, top: cam.y - hh, bottom: cam.y + hh, width: hw * 2, height: hh * 2 };
+  }
+  // 镜头取景范围：双方全部存活角色（观战模式下没有玩家，就框住所有人）
+  function framedFighters() {
+    const list = fighters.filter(f => !f.dead);
+    return list.length ? list : fighters.slice();
+  }
+  // 目标镜头：视野随最远间距缩放，居中于包围盒中点并夹在世界边界内
+  function cameraTarget() {
+    const list = framedFighters();
+    if (!list.length) return { zoom: W / CAM_NEAR_W, mid: WORLD_W / 2 };
+    let minX = list[0].x, maxX = list[0].x;
+    for (const f of list) { if (f.x < minX) minX = f.x; if (f.x > maxX) maxX = f.x; }
+    const span = maxX - minX;
+    // 拉到最远时正好看完整张地图（地图越宽，允许缩得越小）
+    const zoom = clamp(W / Math.max(CAM_NEAR_W, span + CAM_MARGIN * 2), W / WORLD_W, W / CAM_NEAR_W);
+    return { zoom, mid: (minX + maxX) / 2 };
+  }
+  function updateCamera(dt) {
+    const { zoom: want, mid } = cameraTarget();
+    // 需要拉远时立即跟上（否则可能出画），需要拉近时平滑推进
+    cam.zoom = want < cam.zoom ? want : lerp(cam.zoom, want, 1 - Math.exp(-dt * 4));
+    const hw = W / (2 * cam.zoom);
+    const targetX = hw * 2 >= WORLD_W ? WORLD_W / 2 : clamp(mid, hw, WORLD_W - hw);
+    cam.x = lerp(cam.x, targetX, 1 - Math.exp(-dt * 8));
+    cam.y = 588 - 228 / cam.zoom; // 让地面始终落在视口下方同一位置
+  }
+  // 回合开始：镜头直接到位，避免从上一局位置飞过去
+  function snapCamera() {
+    const { zoom, mid } = cameraTarget();
+    cam.zoom = zoom;
+    cam.x = W / (2 * zoom) * 2 >= WORLD_W ? WORLD_W / 2 : clamp(mid, W / (2 * zoom), WORLD_W - W / (2 * zoom));
+    cam.y = 588 - 228 / zoom;
+  }
+
+  // ---------- 基础工具 ----------
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const ease = t => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
+  const rad = d => d * Math.PI / 180;
+  const limb = (p, ang, len) => ({ x: p.x + Math.sin(ang) * len, y: p.y + Math.cos(ang) * len });
+  const dist2 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+  // ---------- 输入 ----------
+  const keys = {}, pressed = {};
+  const NAV_KEYS = ['arrowleft', 'arrowright', 'arrowup', 'arrowdown', ' ', 'w', 'a', 's', 'd', 'j', 'k'];
+  window.addEventListener('keydown', e => {
+    const k = e.key.toLowerCase();
+    if (NAV_KEYS.includes(k)) e.preventDefault();
+    if (!keys[k]) pressed[k] = true;
+    keys[k] = true;
+    initAudio();
+  });
+  window.addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+  window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+  function consume(k) { if (pressed[k]) { pressed[k] = false; return true; } return false; }
+  function clearPressed() { for (const k in pressed) pressed[k] = false; }
+
+  // ---------- 音效（WebAudio 合成） ----------
+  // 全部为实时合成，不依赖外部音频文件：振荡器负责音高，滤波噪声负责材质与风声
+  let actx = null, muted = false, bus = null;
+  function initAudio() {
+    if (!actx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) actx = new AC();
+    }
+    if (actx && actx.state === 'suspended') actx.resume();
+  }
+  // 主输出：过一级压缩，避免连击时多段音效叠在一起削顶
+  function audioBus() {
+    if (!actx) return null;
+    if (bus) return bus;
+    bus = actx.createGain(); bus.gain.value = .85;
+    try {
+      const comp = actx.createDynamicsCompressor();
+      comp.threshold.value = -20; comp.knee.value = 24; comp.ratio.value = 3;
+      comp.attack.value = .004; comp.release.value = .2;
+      bus.connect(comp); comp.connect(actx.destination);
+    } catch (e) { bus.connect(actx.destination); }
+    return bus;
+  }
+  // 音高音：带极短起音，避免方波起振的爆音
+  function tone(freq, dur, type = 'sine', vol = .06, slideTo = null, delay = 0) {
+    if (!actx || muted) return;
+    const out = audioBus(); if (!out) return;
+    const t = actx.currentTime + delay;
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.type = type; o.frequency.setValueAtTime(freq, t);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(30, slideTo), t + dur);
+    g.gain.setValueAtTime(.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol, t + Math.min(.018, dur * .25));
+    g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+    o.connect(g); g.connect(out);
+    o.start(t); o.stop(t + dur + .03);
+  }
+  // 噪声：f1 存在时滤波中心会从 freq 扫到 f1，用来做风声/挥空
+  function noise(dur, vol = .08, freq = 1200, q = 1, delay = 0, f1 = null) {
+    if (!actx || muted) return;
+    const out = audioBus(); if (!out) return;
+    const t = actx.currentTime + delay, n = Math.max(1, Math.floor(actx.sampleRate * dur));
+    const buf = actx.createBuffer(1, n, actx.sampleRate), d = buf.getChannelData(0);
+    for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / n, .7);
+    const src = actx.createBufferSource(); src.buffer = buf;
+    const f = actx.createBiquadFilter(); f.type = 'bandpass'; f.Q.value = q;
+    f.frequency.setValueAtTime(freq, t);
+    if (f1) f.frequency.exponentialRampToValueAtTime(Math.max(60, f1), t + dur);
+    const g = actx.createGain(); g.gain.value = vol;
+    src.connect(f); f.connect(g); g.connect(out); src.start(t);
+  }
+  // 低频撞击：钝器的「闷」来自这一层
+  function thud(base = 90, dur = .18, vol = .14, delay = 0) {
+    tone(base, dur, 'sine', vol, base * .45, delay);
+    noise(dur * .55, vol * .45, base * 7, .7, delay, base * 2);
+  }
+  // 金属：三个失谐分音 + 高频噪声，铁器相击
+  function clang(base = 900, dur = .2, vol = .05, delay = 0) {
+    const parts = [[1, 1], [2.41, .6], [3.83, .35]];
+    for (const [m, v] of parts) tone(base * m, dur, 'triangle', vol * v, base * m * .97, delay);
+    noise(dur * .6, vol * .8, base * 3, 1.5, delay);
+  }
+
+  // 地面材质：决定脚步与落地音
+  function surfaceOf() {
+    switch (activeMap.deco) {
+      case 'snow': return 'snow';
+      case 'bamboo': case 'dojo': return 'wood';
+      case 'neon': case 'forge': return 'metal';
+      default: return 'stone';
+    }
+  }
+
+  const SFX = {
+    // 挥击起手：按武器材质给不同的风声
+    swing: type => {
+      if (type === 'bow') { tone(430, .1, 'triangle', .05, 190); noise(.1, .045, 2600, 1.6, 0, 1400); }
+      else if (type === 'gun') { noise(.07, .13, 1500, .8, 0, 480); thud(120, .1, .1); }
+      else if (type === 'saber') { tone(760, .12, 'triangle', .04, 430); noise(.1, .045, 2800, 2, 0, 1600); }
+      else if (type === 'plasma') { tone(130, .2, 'sawtooth', .08, 62); noise(.16, .06, 800, .8, 0, 360); }
+      else if (type === 'spear') { noise(.09, .06, 2300, 2.4, 0, 1200); }
+      else noise(.11, .06, 1800, 1.1, 0, 1100);
+    },
+    // 打空：只有一道短促的风
+    whiff: (type, vol = 1) => {
+      const v = vol * (type === 'spear' ? .8 : 1);
+      noise(.13, .05 * v, 2000, 1.3, 0, 700);
+      if (type === 'fist') noise(.08, .03 * v, 900, .8, 0, 500);
+    },
+    // 命中：按武器材质分金属与钝击
+    hit: (heavy, id) => {
+      const metal = id === 'sword' || id === 'saber' || id === 'plasma' || id === 'spear';
+      if (metal) {
+        clang(heavy ? 760 : 1040, heavy ? .26 : .16, heavy ? .055 : .04);
+        thud(heavy ? 84 : 120, .15, heavy ? .1 : .07);
+      } else {
+        thud(heavy ? 92 : 132, heavy ? .2 : .13, heavy ? .16 : .12);
+        noise(heavy ? .16 : .1, .09, heavy ? 700 : 1200, .8);
+      }
+    },
+    // 格挡：铁器互击，短而亮
+    block: () => { clang(1450, .16, .05); thud(180, .1, .06); },
+    // 弹反：金属长鸣 + 上挑的铃音
+    parry: () => {
+      clang(1250, .34, .055);
+      tone(1560, .3, 'sine', .05, 2300);
+      tone(2340, .24, 'sine', .025, 3000, .02);
+      noise(.12, .03, 4200, 2.4);
+    },
+    boom: () => { thud(64, .34, .2); noise(.3, .15, 460, .7); noise(.18, .07, 1600, .8, .04); },
+    jump: () => { tone(280, .14, 'sine', .05, 560); noise(.07, .03, 1400, 1.2, 0, 2200); },
+    land: (power = .5) => {
+      const v = clamp(power, .15, 1);
+      thud(70 + 40 * (1 - v), .1 + .12 * v, .05 + .1 * v);
+      const s = surfaceOf();
+      if (s === 'snow') noise(.14, .05 * v, 3200, 1.1);
+      else if (s === 'metal') noise(.08, .035 * v, 2600, 2.2);
+    },
+    step: (hard = true) => {
+      const v = hard ? 1 : .45, s = surfaceOf();
+      if (s === 'wood') { thud(150, .07, .05 * v); noise(.05, .03 * v, 950, 1.2); }
+      else if (s === 'snow') noise(.09, .05 * v, 3000, 1.3);
+      else if (s === 'metal') { tone(520, .06, 'triangle', .018 * v, 420); noise(.05, .028 * v, 2400, 2); }
+      else noise(.055, .04 * v, 1900, 1.6);
+    },
+    slide: () => { noise(.24, .06, 760, .6, 0, 320); thud(120, .1, .05); },
+    kill: () => { tone(520, .18, 'square', .07, 880); tone(780, .22, 'square', .06, 1180, .09); thud(80, .3, .16, .05); },
+    hurt: () => { tone(150, .2, 'sawtooth', .08, 70); noise(.1, .05, 600, .8); },
+    swap: () => { tone(600, .07, 'triangle', .04, 900); noise(.06, .03, 3000, 2, .04, 1600); },
+    // 机关
+    spring: () => { tone(300, .26, 'sine', .06, 940); tone(620, .18, 'triangle', .028, 1300, .02); },
+    zap: () => { noise(.12, .08, 3200, 1.1, 0, 900); tone(1500, .07, 'square', .028, 320); },
+    sizzle: () => { noise(.2, .045, 2400, .55, 0, 1500); tone(90, .12, 'sawtooth', .02, 60); },
+    pit: () => { noise(.55, .07, 900, .5, 0, 180); thud(70, .3, .18, .42); },
+    wind: () => { noise(.8, .035, 620, .4, 0, 260); },
+    // 连击里程碑：音高随连击数上行
+    combo: n => {
+      const base = 520 * Math.pow(1.06, Math.min(12, n));
+      tone(base, .1, 'triangle', .045, base * 1.5);
+      tone(base * 2, .08, 'sine', .02, base * 3, .04);
+    },
+    // 界面
+    ui: kind => {
+      if (kind === 'start') { tone(520, .1, 'triangle', .05, 780); tone(780, .16, 'triangle', .04, 1040, .07); }
+      else if (kind === 'pick') { tone(880, .05, 'triangle', .03, 1180); }
+      else tone(660, .045, 'sine', .025, 520);
+    },
+    // 局末：胜/负两种短句
+    round: win => {
+      if (win) [523, 659, 784, 1046].forEach((f, i) => tone(f, .18, 'triangle', .05, f, i * .08));
+      else [440, 349, 262].forEach((f, i) => tone(f, .24, 'triangle', .05, f * .98, i * .11));
+    },
+    // 环境音：每张地图一种，音量很低，只做「有人气」的底色
+    ambient: kind => {
+      if (kind === 'temple') { tone(420, .16, 'sine', .018, 300); noise(.06, .012, 1800, 2); }
+      else if (kind === 'city') { tone(300, .5, 'triangle', .012, 280); noise(.7, .014, 700, .5, 0, 340); }
+      else if (kind === 'snowwind') { noise(1.1, .022, 700, .45, 0, 280); }
+      else if (kind === 'fire') { for (let i = 0; i < 3; i++) noise(.06 + Math.random() * .1, .016, 1600 + Math.random() * 2200, .9, Math.random() * .5); }
+      else if (kind === 'forest') {
+        const b = 1500 + Math.random() * 900;
+        tone(b, .07, 'sine', .014, b * 1.5); tone(b * 1.4, .06, 'sine', .01, b * .9, .09);
+      } else if (kind === 'hum') { tone(60, .7, 'sine', .016, 58); noise(.5, .01, 3000, 3, 0, 4200); }
+    },
+  };
+  // 地图 → 环境音
+  const MAP_AMBIENT = { dojo: 'temple', rooftop: 'city', snow: 'snowwind', forge: 'fire', bamboo: 'forest', neon: 'hum' };
+
+  // ---------- 武器配置 ----------
+  // range: 有效攻击距离(px)  damage: 基础伤害  speed: 攻击周期(秒)
+  const WEAPONS = [
+    {
+      id: 'fist', name: '徒手', tag: '极快', damage: 9, range: 66, speed: .25, type: 'melee', knock: 190, color: '#334155',
+      skill: { name: '狂乱连打', cd: 6, desc: '6 记快拳' },
+      wind: { lean: -8, fa: -48, fb: -28, ba: -26, bb: -18, fl: 8, fk: 8, bl: -8, bk: 8 },
+      strike: { lean: 14, fa: 92, fb: 6, ba: -36, bb: -16, fl: -14, fk: 12, bl: 18, bk: 12 },
+    },
+    {
+      id: 'sword', name: '长剑', tag: '均衡', damage: 15, range: 96, speed: .34, type: 'melee', knock: 260, color: '#64748b',
+      skill: { name: '剑气斩', cd: 9, desc: '远程剑气' },
+      wind: { lean: -14, fa: -104, fb: -34, ba: -36, bb: -20, fl: 12, fk: 10, bl: -12, bk: 10 },
+      strike: { lean: 16, fa: 88, fb: 4, ba: -44, bb: -16, fl: -16, fk: 14, bl: 22, bk: 14 },
+    },
+    {
+      id: 'spear', name: '长枪', tag: '远距', damage: 19, range: 134, speed: .46, type: 'melee', knock: 320, color: '#b45309',
+      skill: { name: '随机突击', cd: 10, desc: '突进穿刺 / 连环戳刺' },
+      skills: [
+        { id: 'rush', name: '突进穿刺', desc: '冲锋击飞' },
+        { id: 'combo', name: '连环戳刺', desc: '前移连刺' },
+      ],
+      wind: { lean: -12, fa: -76, fb: 52, ba: -40, bb: -18, fl: 14, fk: 10, bl: -14, bk: 10 },
+      strike: { lean: 19, fa: 84, fb: -2, ba: -30, bb: -18, fl: -18, fk: 12, bl: 24, bk: 12 },
+    },
+    {
+      id: 'bow', name: '弓', tag: '抛射', damage: 13, range: 720, speed: .52, type: 'projectile', knock: 170, color: '#c2410c',
+      skill: { name: '随机箭术', cd: 11, desc: '箭雨 / 传送箭' },
+      skills: [
+        { id: 'volley', name: '箭雨', desc: '五箭齐发' },
+        { id: 'teleport', name: '传送箭', desc: '命中即传送' },
+      ],
+      projSpeed: 980, projGravity: 150,
+      wind: { lean: -4, fa: 66, fb: 6, ba: -72, bb: -34, fl: 8, fk: 8, bl: -8, bk: 8 },
+      strike: { lean: 6, fa: 78, fb: 4, ba: -18, bb: -8, fl: -6, fk: 8, bl: 10, bk: 8 },
+    },
+    {
+      id: 'gun', name: '枪械', tag: '高速', damage: 9, range: 900, speed: .36, type: 'projectile', knock: 120, color: '#475569',
+      skill: { name: '弹幕扫射', cd: 12, desc: '八发速射' },
+      projSpeed: 1150, projGravity: 0,
+      wind: { lean: -6, fa: 62, fb: 12, ba: 48, bb: 26, fl: 8, fk: 8, bl: -8, bk: 8 },
+      strike: { lean: 8, fa: 76, fb: 4, ba: 58, bb: 16, fl: -8, fk: 10, bl: 12, bk: 10 },
+    },
+    {
+      id: 'disc', name: '飞盘', tag: '回旋', damage: 12, range: 380, speed: .48, type: 'projectile', knock: 180, color: '#0ea5e9',
+      skill: { name: '随机飞盘', cd: 10, desc: '回旋风暴 / 多重投掷' },
+      skills: [
+        { id: 'storm', name: '回旋风暴', desc: '多次反弹' },
+        { id: 'multi', name: '多重投掷', desc: '三连飞盘' },
+      ],
+      projSpeed: 720, projGravity: 0,
+      wind: { lean: -10, fa: 58, fb: 12, ba: -40, bb: -18, fl: 8, fk: 8, bl: -8, bk: 8 },
+      strike: { lean: 12, fa: 88, fb: 6, ba: -26, bb: -12, fl: -8, fk: 10, bl: 12, bk: 10 },
+    },
+    {
+      id: 'saber', name: '双光剑', tag: '双形态', damage: 8, range: 72, speed: .17, type: 'melee', knock: 120, color: '#22d3ee',
+      skill: { name: '随机光剑', cd: 10, desc: '电击 / 投掷' },
+      skills: [
+        { id: 'shock', name: '电击', desc: '伤害并麻痹 1.2 秒' },
+        { id: 'throw', name: '投掷双光剑', desc: '旋转飞出再回手' },
+      ],
+      wind: { lean: -12, fa: -96, fb: -40, ba: -90, bb: -44, fl: 12, fk: 10, bl: -12, bk: 10 },
+      strike: { lean: 16, fa: 96, fb: 10, ba: 88, bb: 14, fl: -14, fk: 12, bl: 20, bk: 12 },
+    },
+    {
+      id: 'plasma', name: '等离子炮', tag: '爆破', damage: 21, range: 660, speed: .6, type: 'projectile', knock: 430, color: '#dc2626',
+      skill: { name: '等离子连发', cd: 11, desc: '连续三发能量弹' },
+      projSpeed: 730, projGravity: 0,
+      wind: { lean: -9, fa: 56, fb: 16, ba: 44, bb: 24, fl: 14, fk: 12, bl: -10, bk: 8 },
+      strike: { lean: 13, fa: 74, fb: 6, ba: 56, bb: 20, fl: -10, fk: 12, bl: 14, bk: 10 },
+    },
+  ];
+
+  // 双光剑形态：双手=左右手各一把、极快但范围小；单手=剑柄对接成双刃长兵器、慢但范围大、击退更猛
+  const SABER_FORMS = {
+    dual:   { name: '双手', tag: '双手·极速', damage: 8, range: 72, speed: .17, knock: 120 },
+    single: { name: '单手', tag: '单手·范围', damage: 15, range: 128, speed: .34, knock: 400 },
+  };
+  function saberFormOf(f) { return f.saberForm === 'single' ? 'single' : 'dual'; }
+  // 统一取武器数值：双光剑按当前形态取，其余武器直接用配置值
+  function weaponStats(f, w = f.weapon) {
+    if (w.id === 'saber') {
+      const s = SABER_FORMS[saberFormOf(f)];
+      return { damage: s.damage, range: s.range, speed: s.speed, knock: s.knock, tag: s.tag };
+    }
+    return { damage: w.damage, range: w.range, speed: w.speed, knock: w.knock, tag: w.tag };
+  }
+
+  // ---------- 地图 ----------
+  // 地图改「配色 / 装饰 / 地面高度 / 地形」；地形包含多层平台与专属机关，
+  // 机关对双方同等生效，AI 会绕开伤害区、跳上平台，因此不会变成单方面优势。
+  // 地面高度限制在 574–602，保证底部武器栏与跳跃空间都不受挤压。
+  // 平台高度以「台面距地面」给出：78 可一跳踩上，156 需借第一层或弹跳板上去。
+  const platL = (x, dy, w) => [x, dy, w];
+  const platR = (x, dy, w) => [WORLD_W - x - w, dy, w];
+  const zoneL = (x, w) => [x, w];
+  const zoneR = (x, w) => [WORLD_W - x - w, w];
+  const MAPS = [
+    {
+      id: 'dojo', name: '道场', tag: '弹跳板', groundY: 588, deco: 'dojo', accent: '#b45309',
+      sky: ['#f9f7f2', '#f1ebdf', '#e6dccb'], grid: 'rgba(120,100,70,.07)',
+      ground: '#ded3bf', top: '#3b352b', detail: 'rgba(90,75,50,.22)',
+      slab: ['#c2ab84', '#7d6647'],
+      plat: [platL(620, 78, 220), platR(620, 78, 220), platL(700, 156, 220), platR(700, 156, 220)],
+      zone: { type: 'spring', label: '木板阵', tip: '踩上弹跳木板会被弹到半空，可以借它上第二层平台', zones: [[960, 90]] },
+    },
+    {
+      id: 'rooftop', name: '天台', tag: '楼间缺口', groundY: 574, deco: 'rooftop', accent: '#0891b2',
+      sky: ['#f4f8fd', '#e6effa', '#dbe8f6'], grid: 'rgba(70,100,140,.08)',
+      ground: '#cdd9e9', top: '#1e293b', detail: 'rgba(60,90,130,.25)',
+      slab: ['#c4d0dd', '#7b8b9d'],
+      plat: [platL(620, 86, 200), platR(620, 86, 200), platL(700, 172, 240), platR(700, 172, 240)],
+      zone: { type: 'pit', label: '楼间缺口', tip: '楼板缺口会直接掉下去：坠落扣 14 血，并被送回缺口边缘', zones: [[960, 110]] },
+    },
+    {
+      id: 'snow', name: '雪原', tag: '冰面', groundY: 596, deco: 'snow', accent: '#0284c7',
+      sky: ['#fbfdff', '#eef6fb', '#e3eef7'], grid: 'rgba(80,120,150,.07)',
+      ground: '#e7f1f7', top: '#1e293b', detail: 'rgba(80,120,150,.18)',
+      slab: ['#dbe9f3', '#9cb2c2'],
+      plat: [platL(620, 70, 200), platR(620, 70, 200)],
+      zone: { type: 'ice', label: '冰面', tip: '冰面上起步和刹车都变慢，急停会滑出去，滑铲能滑得更远', zones: [[860, 280]] },
+    },
+    {
+      id: 'forge', name: '熔炉', tag: '岩浆缝', groundY: 602, deco: 'forge', accent: '#dc2626',
+      sky: ['#fff8f0', '#fdeee0', '#f8e0cb'], grid: 'rgba(150,90,50,.07)',
+      ground: '#e6d0bb', top: '#3f2a1d', detail: 'rgba(150,90,50,.2)',
+      slab: ['#c7b19c', '#7a6350'],
+      plat: [[840, 78, 320]],
+      zone: { type: 'lava', label: '岩浆缝', tip: '岩浆缝会持续灼烧：站在上面每秒掉近 10 血，跳过去或绕开', zones: [zoneL(700, 120), zoneR(700, 120)] },
+    },
+    {
+      id: 'bamboo', name: '竹林', tag: '强风', groundY: 588, deco: 'bamboo', accent: '#16a34a',
+      sky: ['#f8fbf5', '#ebf3e4', '#dcebd2'], grid: 'rgba(70,110,60,.07)',
+      ground: '#d7e2cb', top: '#2f3a26', detail: 'rgba(70,110,60,.2)',
+      slab: ['#c3cba9', '#7b8a62'],
+      plat: [platL(620, 78, 200), platR(620, 78, 200), platL(700, 156, 200), platR(700, 156, 200)],
+      zone: { type: 'wind', label: '强风', tip: '每隔 6 秒风向反转，会把双方一起吹偏，出招前要看风', zones: [] },
+    },
+    {
+      id: 'neon', name: '霓虹', tag: '电地板', groundY: 578, deco: 'neon', accent: '#7c3aed',
+      sky: ['#f8f5ff', '#efe9fb', '#e5dbf6'], grid: 'rgba(110,70,180,.07)',
+      ground: '#dcd1ef', top: '#241c38', detail: 'rgba(110,70,180,.2)',
+      slab: ['#cfc6e4', '#6f638c'],
+      plat: [platL(620, 86, 200), platR(620, 86, 200), platL(700, 172, 240), platR(700, 172, 240)],
+      zone: { type: 'shock', label: '电地板', tip: '电地板每 4.6 秒充能一次，最后 1.1 秒通电，站在上面会被电麻', zones: [[950, 100]] },
+    },
+    {
+      // 超宽平地：只有草地和远山，没有平台也没有机关，纯粹比走位与追击
+      id: 'field', name: '旷野', tag: '超宽平地', groundY: 596, deco: 'field', accent: '#65a30d',
+      w: 3200, startX: 900,
+      sky: ['#f9fdf5', '#eef8e6', '#dfefd1'], grid: 'rgba(110,150,80,.045)',
+      ground: '#dbe8c8', top: '#46583a', detail: 'rgba(96,124,70,.16)',
+      slab: ['#c6d5b2', '#728357'],
+      plat: [], zone: null,
+    },
+  ];
+  // 地图选择：>=0 为固定地图索引，<0 为每局随机（与武器随机共用 -1 语义）
+  let mapIdx = 0;
+  let activeMap = MAPS[0];
+  function pickMap() {
+    if (mapIdx < 0) return MAPS[Math.floor(Math.random() * MAPS.length)];
+    return MAPS[clamp(mapIdx, 0, MAPS.length - 1)];
+  }
+
+  // ---------- 地形：多层平台与机关 ----------
+  // plats：本局平台（世界坐标，y 是台面高度，单向——只能从上方落到台面上）
+  // zones：本局机关区域（x 区间）；zoneType 为本局机关类型
+  const plats = [];
+  const zones = [];
+  let zoneType = null;      // 'lava' | 'ice' | 'shock' | 'pit' | 'spring' | 'wind'
+  let zoneT = 0;            // 机关周期计时（电地板充放电、岩浆脉动）
+  let ambT = 4;             // 环境音间隔计时
+  let windDir = 1, windT = 0;
+  const SHOCK_CYCLE = 4.6, SHOCK_LIVE = 1.15;   // 电地板：4.6s 一轮，最后 1.15s 通电
+
+  function buildTerrain() {
+    plats.length = 0; zones.length = 0;
+    const m = activeMap;
+    for (const [x, dy, w] of (m.plat || [])) plats.push({ x, y: GROUND - dy, w, dy, hit: 0 });
+    zoneType = m.zone ? m.zone.type : null;
+    if (m.zone) for (const [x, w] of m.zone.zones) zones.push({ x, w, t: 0 });
+    zoneT = 0; windDir = 1; windT = 0;
+  }
+  const inZone = (f, z) => f.x > z.x - 8 && f.x < z.x + z.w + 8;
+  // 缺口：地面没有接住角色的那段（站在上方平台时不受影响）
+  function inPit(x) {
+    if (zoneType !== 'pit') return false;
+    for (const z of zones) if (x > z.x + 4 && x < z.x + z.w - 4) return true;
+    return false;
+  }
+  function shockPhase() { return zoneT % SHOCK_CYCLE; }
+  function shockLive() { return shockPhase() > SHOCK_CYCLE - SHOCK_LIVE; }
+  // 0→1：通电前的蓄能进度，用于画预警
+  function shockCharge() { return clamp((shockPhase() - (SHOCK_CYCLE - SHOCK_LIVE - 1)) / 1, 0, 1); }
+  // 某个落脚点是否危险：岩浆、缺口、正在（或马上）通电的电地板。冰面 / 木板 / 强风不算
+  function hazardAt(x) {
+    if (zoneType === 'pit') return inPit(x);
+    if (zoneType === 'lava') return zones.some(z => x > z.x - 18 && x < z.x + z.w + 18);
+    if (zoneType === 'shock') {
+      if (!shockLive() && shockCharge() < .5) return false;
+      return zones.some(z => x > z.x - 18 && x < z.x + z.w + 18);
+    }
+    return false;
+  }
+  // 角色脚下的落脚面（地面或平台），用于影子与相机
+  function floorAt(x, y) {
+    let best = GROUND;
+    for (const p of plats) {
+      if (x < p.x - 6 || x > p.x + p.w + 6) continue;
+      if (p.y >= y - 1 && p.y < best) best = p.y;
+    }
+    return best;
+  }
+
+  // ---------- 姿态（骨骼角度，单位：度；0=向下，正=向前） ----------
+  function P(o = {}) {
+    return Object.assign({ lean: 0, head: 0, fa: 12, fb: 8, ba: -12, bb: -8, fl: 6, fk: 4, bl: -6, bk: 4, crouch: 0 }, o);
+  }
+  function blendPose(a, b, t) {
+    const out = {};
+    for (const k in a) out[k] = lerp(a[k], b[k], t);
+    return out;
+  }
+  function idlePose(f) {
+    // 血量越低呼吸越重：幅度、频率、驼背程度一起加，打残的对手一眼看得出来在喘
+    const tired = 1 - clamp(f.hp / f.maxHp, 0, 1);
+    const b = Math.sin(f.st * (2.6 + tired * 2.4) + f.breathPhase) * (1.8 + tired * 2.6);
+    return P({
+      lean: tired * 4, head: b * .35 + tired * 7,
+      fa: 12 + b + tired * 6, fb: 8 + tired * 10, ba: -12 - b - tired * 4, bb: -8 - tired * 6,
+      fl: 6, fk: 4, bl: -6, bk: 4, crouch: Math.abs(b) * .4 + tired * 5,
+    });
+  }
+  function runPose(f) {
+    // 相位取负：支撑腿着地时向后蹬地，摆动腿向前抬膝，避免“倒着走”
+    const t = f.st * Math.abs(f.vx) * .042;
+    const s = -Math.sin(t), c = Math.cos(t);
+    return P({
+      lean: 8, head: -3,
+      fa: 12 - 34 * s, fb: 22 + 16 * Math.max(0, s),
+      ba: -12 + 34 * s, bb: 22 + 16 * Math.max(0, -s),
+      fl: 42 * s, fk: 12 - 72 * Math.max(0, s),
+      bl: -42 * s, bk: 12 - 72 * Math.max(0, -s),
+      crouch: 3 + 2 * Math.abs(c),
+    });
+  }
+  const jumpPose = () => P({ lean: 6, head: -4, fa: -52, fb: 18, ba: -74, bb: 28, fl: 34, fk: 62, bl: -22, bk: 46, crouch: -3 });
+  const fallPose = () => P({ lean: -5, head: 3, fa: 34, fb: 18, ba: -42, bb: 20, fl: 14, fk: 14, bl: -14, bk: 20, crouch: 0 });
+  // 滑铲：头朝后、双脚朝前，身体贴地高速前滑
+  const slidePose = () => P({ lean: -76, head: 6, fa: -70, fb: -20, ba: -88, bb: -16, fl: 82, fk: -20, bl: 84, bk: -40, crouch: 32 });
+  const hitPose = f => {
+    // 受击方向决定后仰方向：被从右打就向左倒，头偏向来拳侧
+    const dir = f.hitDir || -1;
+    const lean = (-24 - 8 * (f.hitstun > .25 ? 1 : 0)) * dir;
+    return P({ lean, head: 20 * dir, fa: -58 * dir, fb: -26, ba: -72 * dir, bb: -22,
+      fl: -22 * dir, fk: 26, bl: 20 * dir, bk: 14, crouch: 5 });
+  };
+  const deadPose = () => P({ lean: 84, head: 22, fa: 104, fb: 18, ba: 122, bb: 26, fl: 78, fk: 18, bl: -58, bk: 42, crouch: 34 });
+  function attackPose(f) {
+    const a = f.attack, w = a.weapon, t = a.t / a.dur;
+    const wind = P(w.wind), strike = P(w.strike);
+    if (a.type === 'heavy') { wind.lean *= 1.35; strike.lean *= 1.3; strike.fk *= 1.2; }
+    const rest = P({ lean: f.grounded ? 2 : -3 });
+    if (t < .26) return blendPose(rest, wind, ease(t / .26));
+    if (t < .48) return blendPose(wind, strike, ease((t - .26) / .22));
+    // 收招时略微过冲再回落，手臂有跟随之势而不是硬邦邦地弹回
+    const k = clamp((t - .48) / .52, 0, 1);
+    return blendPose(strike, rest, ease(k) + Math.sin(k * Math.PI) * .1);
+  }
+  function blockPose(f) {
+    const braced = f.parryT > 0 ? -6 : 0;
+    return P({ lean: -6 + braced, head: 4, fa: 62, fb: 118, ba: -18, bb: -96, fl: 12, fk: 14, bl: -14, bk: 12, crouch: 3 });
+  }
+  function skillPose(f) {
+    const s = f.skillState;
+    if (s.id === 'spear') return P({ lean: 31, head: -7, fa: 98, fb: 2, ba: -50, bb: -12, fl: 46, fk: 10, bl: -36, bk: 18 });
+    if (s.id === 'spearCombo') {
+      // 连环戳刺：前臂随每一刺快速伸缩
+      const jab = Math.sin(s.t * 52) * 16;
+      return P({ lean: 15, head: -3, fa: 92 + jab, fb: 4, ba: -38, bb: -12, fl: 16, fk: 8, bl: -14, bk: 12 });
+    }
+    if (s.id === 'fist') {
+      const swing = Math.sin(s.t * 46) * 28;
+      return P({ lean: 17, head: 2, fa: 86 + swing, fb: 6, ba: -42, bb: -10, fl: 8, fk: 12, bl: -12, bk: 10 });
+    }
+    if (s.id === 'gun') return P({ lean: 11, fa: 76, fb: 4, ba: 58, bb: 16, fl: -4, fk: 10, bl: 8, bk: 10 });
+    if (s.id === 'saberShock') return P({ lean: 13, fa: 84, fb: 8, ba: 70, bb: 12, fl: 10, fk: 10, bl: -10, bk: 10 });
+    const st = P(f.weapon.strike); st.lean *= 1.15; st.fa *= 1.08; return st;
+  }
+
+  // ---------- 战斗实体 ----------
+  class Fighter {
+    constructor(x, color, name, isPlayer) {
+      this.x = x; this.y = GROUND; this.vx = 0; this.vy = 0;
+      this.facing = isPlayer ? 1 : -1;
+      this.faceX = isPlayer ? 1 : -1;   // 渲染用朝向（-1..1 插值）：转身时先压扁再翻面
+      this.ghosts = []; this.ghostT = 0; // 滑铲 / 高速击飞的残影
+      this.spawnFlash = 0;               // 入场放大与闪光
+      // 呼吸相位：让多个人物不要同拍呼吸
+      this.breathPhase = Math.random() * Math.PI * 2;
+      this.color = color; this.name = name; this.isPlayer = isPlayer;
+      this.team = isPlayer ? 0 : 1;   // 0 = 我方，1 = 敌方（AI 队友创建后会被改成 0）
+      this.slot = 0;                  // 同阵营内的序号，决定包围站位
+      this.maxHp = 100; this.hp = 100; this.dmgMult = 1;
+      this.st = 0; this.state = 'idle'; this.grounded = true;
+      this.pose = P(); this.weapon = WEAPONS[1];
+      this.attack = null; this.buffer = 0; this.bufferType = 'light'; this.atkCooldown = 0;
+      this.hitstun = 0; this.invuln = 0; this.flash = 0; this.hitDir = -1;
+      // 硬直宽限期：玩家挨打后短时间内不再叠加硬直（多人围殴时的脱困保护）
+      this.stunGraceT = 0;
+      this.squash = 0; this.squashV = 0; this.wasGrounded = true;
+      this.hitStreak = 0; this.hitStreakT = 0;
+      this.comboStep = 0; this.comboTimer = 0;
+      this.slideT = 0; this.slideCd = 0;
+      this.hazT = 0;   // 机关触发节流（岩浆跳伤害 / 电地板放电 / 弹跳板）
+      // 格挡 / 弹反：按住防御，按下瞬间有弹反窗口
+      this.blocking = false; this.parryT = 0; this.blockCd = 0;
+      this.parryBoostT = 0; this.blockFlash = 0; this.aiBlockT = 0;
+      this.aiParryWin = .14;  // 延时弹反窗口长度（双光剑更长）
+      this.saberPulseT = 0;   // 双光剑举剑时的轮转弹反节拍
+      // 技能：每把武器独立充能，切换武器不会重置
+      this.skillCd = {}; for (const w of WEAPONS) this.skillCd[w.id] = 0;
+      this.skillState = null; this.skillFlash = 0; this.armorFlash = 0;
+      // 双技能武器：每把武器独立抽取并锁定，切换武器不改变，仅在释放后重抽
+      this.skillPick = {};
+      for (const w of WEAPONS) if (w.skills) this.skillPick[w.id] = Math.random() < .5 ? w.skills[0].id : w.skills[1].id;
+      this.dead = false; this.respawnT = 0;
+      this.aiThink = 0; this.aiMode = 'approach'; this.aiSwitch = 8;
+      this.aiReactCd = 0; this.aiZig = 0; this.aiZigSign = 1;
+      // 双光剑：形态状态跟角色走（武器配置是共享对象，不能存形态）
+      this.saberForm = 'dual'; this.saberHoldT = 0; this.saberHoldUsed = false;
+      this.aiToggleCd = 1.2; this.saberToggleCd = 0;
+      this.stepT = 0;       // 脚步节拍
+      this.aiLadderT = 0;   // 爬平台的垂直起跳窗口：期间不横移
+      this.aiJumpCd = 0;    // 地形起跳冷却：避免原地连续弹跳看起来像卡住
+      this.aiDropDir = 0;   // 正在下平台：锁定下台方向，防止在台中间反复改向
+      this.aiSide = 0;      // 多人时的包围侧：-1 从左边贴，+1 从右边贴
+      this.aiGap = 0;       // 站位横向偏移，避免几个敌人叠在一条竖线上
+      // 战术层：锁定目标、抓破绽、格挡反击、压制窗口
+      this.aiTarget = null; // 当前锁定的作战目标
+      this.aiTargetT = 0;   // 锁定剩余时间（到点才重选，避免两个等距目标来回切）
+      this.whiffT = 0;      // 自己挥空后的破绽窗口，对手会趁机反打
+      this.aiCounterT = 0;  // 格挡成功后的反击意图
+      this.aiPressT = 0;    // 打中之后的压制窗口：趁势追击而不是随机停顿
+      // 切换形态 / 单手攻击概率触发的短时弹反罩与麻痹计时
+      this.saberGuardT = 0; this.stunT = 0;
+      // 迎弹格挡：aiFaceLockT 期间保持面向来袭方向（不跟着锁定目标翻面），
+      // aiParryT 是「等子弹飞到剑身前几帧再开弹反窗口」的倒计时
+      this.aiFaceLockT = 0; this.aiParryT = 0;
+      // 逃离伤害区时的短暂收招期：这期间不主动进攻，先走出去
+      this.aiFleeT = 0;
+      // 单局战报：总伤害 / 承受 / 击倒 / 出手命中 / 格挡弹反 / 连击（结算界面用）
+      this.stats = {
+        dmg: 0, taken: 0, kills: 0, swings: 0, hits: 0,
+        blocks: 0, parries: 0, combo: 0, best: 0, comboT: 0,
+        by: {},   // 逐武器累计伤害：中局可能换武器，结算里标「主用」
+      };
+      // 等离子炮动态效果：炮身余热、能量核心脉动相位、后坐力
+      this.plasmaHeat = 0; this.plasmaPhase = 0; this.plasmaRecoil = 0;
+      // 炮口握持角：待机抬平朝前，攻击/技能时顺着手臂（逐帧插值）
+      this.plasmaAim = 1;
+      // 光剑握持角：1=待机时剑刃固定斜朝前上，0=出招时顺着手臂挥出（逐帧插值）
+      this.saberAim = 1;
+    }
+  }
+  // 阵营：team 0 = 我方（玩家 + AI 队友），team 1 = 敌方。
+  // 玩家不参战时 player 为 null，全场由 AI 对打（观战模式）
+  let player = null;
+  let allies = [];
+  let enemies = [];
+  let fighters = [];   // 双方全部角色，便于统一更新与绘制
+  const ENEMY_COLORS = ['#d63830', '#ea580c', '#be123c', '#7c3aed'];
+  const ALLY_COLORS = ['#2563eb', '#0e7490', '#6d28d9', '#0369a1'];
+  const MIXED_ALLY_WEAPONS = [3, 6, 7, 2];   // 混合模式队友默认搭配：弓 / 双光剑 / 等离子炮 / 长枪
+  const HOME_X = () => activeMap.startX || 520;
+  // 我方队友站位：玩家身后依次排开，别和玩家叠在一起
+  function allySpawnX(i) { return clamp(HOME_X() - 130 - i * 112, 120, WORLD_W - 120); }
+  // 敌人出生点：普通场地从右侧错开入场；超宽地图改成「玩家右侧固定距离」，免得开局要走半张图
+  function enemySpawnX(i) {
+    if (WORLD_W > 2400) return clamp(HOME_X() + 640 + i * 150, 140, WORLD_W - 140);
+    const spread = [520, 680, 380, 840];
+    return WORLD_W - spread[i % spread.length];
+  }
+  // 混合对战（不锁武器）时敌人各自拿一把，避免四个人挤在一起用同一种兵器
+  const MIXED_ENEMY_WEAPONS = [1, 2, 4, 5];
+
+  const projectiles = [], particles = [], rings = [], floaters = [];
+  let score = 0, combo = 0, comboTimer = 0, wave = 1, bestCombo = 0;
+  let hitstop = 0, hitstopCd = 0, shake = 0, gameState = 'menu', paused = false;
+  // 局分：每局只结算一次胜方（玩家胜 +1 / 敌人胜 +1），跨局保留
+  let playerWins = 0, enemyWins = 0;
+  // 唯一结算标记 + 结算缓冲：防止重复计分，也用于局末状态机
+  let roundResolved = false, roundWinner = null, roundEndT = 0;
+
+  const MODES = {
+    mixed:  { title: '混合对战', desc: '多武器自由混用 · 多局累计比分', fixedWeapon: false },
+    normal: { title: '普通对战', desc: '双方各锁定一种武器 · 多局累计比分', fixedWeapon: true },
+  };
+  let gameMode = 'mixed';
+  // 普通对战配置的武器（索引），混合对战忽略；RANDOM_PICK 表示每局随机抽取一把
+  const RANDOM_PICK = -1;
+  let playerWeaponIdx = 1;
+  // 逐人武器：每个位置独立配置（索引，RANDOM_PICK 为每局随机）
+  const enemyWeaponIdx = [0, 0, 0, 0];
+  const allyWeaponIdx = [3, 6, 7, 4];
+  // 阵容：每侧固定 4 个位置，值为 'player'（玩家）/ 'ai'（AI）/ 'none'（空位）
+  // 我方第 1 位可放玩家，其余位置只能放 AI 或留空；敌方 4 位全是 AI 或空位
+  const allySlots = ['player', 'none', 'none', 'none'];
+  const enemySlots = ['ai', 'none', 'none', 'none'];
+  function countKind(slots, kind) { return slots.filter(k => k === kind).length; }
+  function hasPlayer() { return allySlots.indexOf('player') >= 0; }
+  function isRandomPick(idx) { return idx === RANDOM_PICK; }
+  // 按配置取武器：随机配置每次调用都重抽，因此每局重建 Fighter 时自然换一把
+  // 非法索引（越界 / undefined / NaN）一律回落到黑刃，避免 weapon 为 undefined 把更新循环打断
+  function configuredWeapon(idx) {
+    if (idx === RANDOM_PICK) return WEAPONS[Math.floor(Math.random() * WEAPONS.length)];
+    const i = Math.round(Number(idx));
+    if (!Number.isFinite(i) || i < 0 || i >= WEAPONS.length) return WEAPONS[1];
+    return WEAPONS[i];
+  }
+
+  // ---------- 阵营与选目标 ----------
+  // 对手集合：所有不同阵营且存活的人；同阵营（玩家与队友之间）不互伤
+  function foes(f) {
+    const out = [];
+    for (const t of fighters) if (t !== f && t.team !== f.team && !t.dead) out.push(t);
+    return out;
+  }
+  function teamMembers(team) { return fighters.filter(f => f.team === team); }
+  function aliveOf(team) { return fighters.filter(f => f.team === team && !f.dead); }
+  function aliveEnemies() { return aliveOf(1); }
+  function myTeam() { return player ? teamMembers(player.team) : teamMembers(0); }
+  // 最近的对手：AI 选目标、玩家技能自动索敌都用它
+  function nearestFoe(f, x = f.x, y = f.y) {
+    let best = null, bd = Infinity;
+    for (const t of foes(f)) {
+      const d = Math.hypot(t.x - x, (t.y - y) * .9);
+      if (d < bd) { bd = d; best = t; }
+    }
+    return best;
+  }
+
+  // 重置单局临时数据：双方实体、投射物、特效、连击、输入与结算标记
+  // 保留累计局分、战斗积分、最高连击、模式与武器配置
+  function resetRound() {
+    // 每局开头确定场地：随机配置时每局重抽，地面高度随地图切换
+    activeMap = pickMap();
+    GROUND = activeMap.groundY;
+    WORLD_W = activeMap.w || 2000;   // 大地图更宽，镜头与边界都跟着变
+    buildTerrain();
+    // 每边至少留一人：整侧都是空位时自动把第 1 位补成 AI，否则这局无法开打
+    if (!allySlots.some(k => k !== 'none')) allySlots[0] = 'ai';
+    if (!enemySlots.some(k => k === 'ai')) enemySlots[0] = 'ai';
+    const nE = countKind(enemySlots, 'ai');
+    const fixed = MODES[gameMode].fixedWeapon;
+    const randomNotes = [];
+
+    fighters = [];
+    player = null;
+    allies = [];
+
+    // 按位置逐个生成：位置号同时决定配色、包围站位和武器配置
+    for (let i = 0; i < 4; i++) {
+      const kind = allySlots[i];
+      if (kind === 'none') continue;
+      if (kind === 'player') {
+        player = new Fighter(HOME_X(), '#16233a', '玩家', true);
+        player.team = 0; player.slot = i;
+        if (fixed) {
+          player.weapon = configuredWeapon(playerWeaponIdx);
+          player.fixedWeapon = true;
+          if (isRandomPick(playerWeaponIdx)) randomNotes.push(`你 ${player.weapon.name}`);
+        }
+        fighters.push(player);
+        continue;
+      }
+      const a = new Fighter(allySpawnX(i), ALLY_COLORS[i], `队友 ${i + 1}`, false);
+      a.team = 0; a.slot = i;
+      a.spawnFlash = .36 + i * .06;
+      a.aiSide = i % 2 === 0 ? 1 : -1;
+      a.aiGap = 30 + i * 20;
+      if (fixed) {
+        a.weapon = configuredWeapon(allyWeaponIdx[i]);
+        a.fixedWeapon = true;
+        if (isRandomPick(allyWeaponIdx[i])) randomNotes.push(`友${i + 1} ${a.weapon.name}`);
+      } else {
+        a.weapon = WEAPONS[MIXED_ALLY_WEAPONS[i % MIXED_ALLY_WEAPONS.length]];
+      }
+      allies.push(a); fighters.push(a);
+    }
+
+    enemies = [];
+    for (let i = 0; i < 4; i++) {
+      if (enemySlots[i] !== 'ai') continue;
+      const e = new Fighter(enemySpawnX(i), ENEMY_COLORS[i], nE > 1 ? `敌人 ${i + 1}` : '敌人', false);
+      e.team = 1; e.slot = i;
+      e.spawnFlash = .45 + i * .06;
+      e.aiSide = i % 2 === 0 ? -1 : 1;
+      e.aiGap = 26 + i * 22;
+      if (fixed) {
+        e.weapon = configuredWeapon(enemyWeaponIdx[i]);
+        e.fixedWeapon = true;
+        if (isRandomPick(enemyWeaponIdx[i])) randomNotes.push(`敌${i + 1} ${e.weapon.name}`);
+      } else {
+        // 混合对战：各敌人错开手持，避免四把同款
+        e.weapon = WEAPONS[MIXED_ENEMY_WEAPONS[i % MIXED_ENEMY_WEAPONS.length]];
+      }
+      enemies.push(e); fighters.push(e);
+    }
+
+    snapCamera();
+    projectiles.length = particles.length = rings.length = floaters.length = 0;
+    // 多人入场：非玩家角色脚下留一圈冲击波，配合从 0.55 倍放大到原尺寸
+    for (const f of fighters) {
+      if (f.isPlayer) continue;
+      rings.push({ x: f.x, y: f.y - 56, t: 0, dur: .5, heavy: true });
+      dust(f.x, f.y, 7, '#cbd5e1');
+    }
+    combo = 0; comboTimer = 0;
+    hitstop = 0; shake = 0; paused = false;
+    roundResolved = false; roundWinner = null; roundEndT = 0;
+    if (randomNotes.length) {
+      const cx = (HOME_X() + enemies[0].x) / 2;
+      floaters.push({ x: cx, y: 172, t: 0, dur: 2, text: `随机武器 · ${randomNotes.join('  ')}`, color: '#1e293b', big: true });
+    }
+    // 随机地图：开局提示本局抽到的场地（固定地图不再提示，避免每局重复刷屏）
+    if (mapIdx < 0) {
+      floaters.push({ x: HOME_X(), y: 208, t: 0, dur: 1.8, text: `地图 · ${activeMap.name}`, color: '#475569' });
+    }
+    clearPressed();
+  }
+
+  // 新比赛：清空累计局分与战斗积分后开始第一局
+  function resetGame() {
+    playerWins = 0; enemyWins = 0; score = 0; bestCombo = 0; wave = 1;
+    resetRound();
+  }
+
+  // ---------- 输入处理 ----------
+  // 同一角色同一时间只允许一个飞盘 / 一把投掷中的光剑在空中
+  function hasDiscInFlight(f) {
+    return projectiles.some(p => p.owner === f && (p.type === 'disc' || p.type === 'discSkill'));
+  }
+  function saberInFlight(f) {
+    return projectiles.some(p => p.owner === f && p.type === 'saberThrow');
+  }
+
+  function requestAttack(f, type) {
+    if (f.dead || f.hitstun > 0 || f.stunT > 0 || f.slideT > 0 || f.skillState || f.blocking) return;
+    if (f.weapon.id === 'disc' && hasDiscInFlight(f)) return;
+    if (f.weapon.id === 'saber' && saberInFlight(f)) return;
+    if (f.attack) { f.buffer = .3; f.bufferType = type; return; }
+    if (f.atkCooldown > 0) { f.buffer = .3; f.bufferType = type; return; }
+    const w = f.weapon;
+    const st = weaponStats(f, w);
+    const step = type === 'light' && f.comboTimer > 0 ? Math.min(3, f.comboStep + 1) : 1;
+    const dur = st.speed * (type === 'heavy' ? 1.6 : 1) * (1 - (step - 1) * .05);
+    f.attack = {
+      type, step, weapon: w, t: 0, dur,
+      dmg: st.damage * (type === 'heavy' ? 1.7 : 1) * (1 + (step - 1) * .2) * f.dmgMult,
+      range: st.range * (type === 'heavy' ? 1.15 : 1),
+      knock: st.knock * (type === 'heavy' ? 1.35 : .68),
+      hit: false, spawned: false,
+    };
+    // 单手形态：每次出手有概率附带短时弹反罩，挥剑即可弹反来招
+    if (w.id === 'saber' && saberFormOf(f) === 'single' && Math.random() < .45) {
+      f.parryT = Math.max(f.parryT, .14);
+      f.saberGuardT = Math.max(f.saberGuardT, .26);
+      f.blockFlash = Math.max(f.blockFlash, .3);
+      sparks(f.x + f.facing * 60, f.y - 62, f.facing, 5, '#67e8f9');
+    }
+    f.comboStep = step; f.comboTimer = .95;
+    f.atkCooldown = dur + .05;
+    f.state = 'attack';
+    f.stats.swings++;
+    SFX.swing(w.type);
+  }
+  function switchWeapon(f, idx) {
+    if (f.dead || idx < 0 || idx >= WEAPONS.length || f.weapon === WEAPONS[idx]) return;
+    f.weapon = WEAPONS[idx]; f.attack = null; f.buffer = 0; f.atkCooldown = Math.max(f.atkCooldown, .16);
+    f.saberHoldT = 0; f.saberHoldUsed = false;
+    if (f.isPlayer) SFX.swap();
+  }
+
+  // 双光剑切换形态：击退并震开近身敌人，切换瞬间自带弹反窗口
+  function toggleSaberForm(f) {
+    if (f.dead || f.hitstun > 0 || f.stunT > 0 || f.weapon.id !== 'saber' || f.saberToggleCd > 0) return false;
+    f.saberForm = saberFormOf(f) === 'dual' ? 'single' : 'dual';
+    f.saberToggleCd = .9;
+    f.attack = null; f.buffer = 0;
+    f.atkCooldown = Math.max(f.atkCooldown, .2);
+    // 切换是原地转剑，弹反判定更宽松且不分正面背面
+    f.parryT = Math.max(f.parryT, .22);
+    f.saberGuardT = Math.max(f.saberGuardT, .34);
+    f.blockFlash = Math.max(f.blockFlash, .5);
+    const cx = f.x + f.facing * 42, cy = f.y - 62;
+    rings.push({ x: cx, y: cy, t: 0, dur: .34, heavy: true });
+    sparks(cx, cy, f.facing, 14, '#67e8f9');
+    sparks(cx, cy, -f.facing, 8, '#a5f3fc');
+    shake = Math.max(shake, 6);
+    SFX.swing('saber');
+    // 击退范围内敌人（正反面都算，属于身周冲击波；多敌人时逐个判定）
+    for (const t of foes(f)) {
+      if (Math.abs(t.x - f.x) < 132 && Math.abs(t.y - f.y) < 118) {
+        dealHit(f, t, 6 * f.dmgMult, 420, false, t.x, t.y - 58, true);
+      }
+    }
+    if (f.isPlayer) {
+      floaters.push({ x: f.x, y: f.y - 140, t: 0, dur: .9, text: SABER_FORMS[saberFormOf(f)].name + '形态', color: '#0e7490', big: true });
+    }
+    return true;
+  }
+
+  // ---------- 武器技能（每把武器独立充能） ----------
+  function skillReady(f, w = f.weapon) { return (f.skillCd[w.id] || 0) <= 0; }
+  // 释放后只重抽该武器自己的技能，其他武器锁定结果不变
+  function rerollSkill(f, w) {
+    if (w.skills) f.skillPick[w.id] = Math.random() < .5 ? w.skills[0].id : w.skills[1].id;
+  }
+  // 技能霸体韧性：出手期间的护体值，受击时扣减，削到 0 才破招
+  // 标定原则：重击（单发 25~36 伤）一发即破，轻击（8~15 伤）要连打两三下；
+  // 出招越慢、越近身的技能越抗打，远程速射类脆一些。
+  const SKILL_POISE = {
+    fist: 24,        // 0.78s 六连拳，慢所以最韧
+    spearCombo: 26,  // 0.72s 连环戳刺
+    spear: 22,
+    gun: 20,         // 0.58s 速射，远程，脆一点
+    discMulti: 20,
+    saberShock: 20,
+    plasmaBurst: 20,
+  };
+  function skillCharge(f, w = f.weapon) {
+    const cd = f.skillCd[w.id] || 0;
+    return clamp(1 - cd / w.skill.cd, 0, 1);
+  }
+  function useSkill(f) {
+    if (f.dead || f.hitstun > 0 || f.slideT > 0 || f.skillState || f.blocking) return false;
+    const w = f.weapon;
+    if (w.id === 'disc' && hasDiscInFlight(f)) return false;
+    if (w.id === 'saber' && saberInFlight(f)) return false;
+    if (!skillReady(f, w)) return false;
+    f.skillCd[w.id] = w.skill.cd;
+    f.skillFlash = .6;
+    f.stats.swings++;   // 战报：技能算一次出手
+    f.attack = null; f.buffer = 0;
+    f.atkCooldown = Math.max(f.atkCooldown, .18);
+    const shownSkill = w.skills ? (w.skills.find(x => x.id === f.skillPick[w.id]) || w.skills[0]).name : w.skill.name;
+    if (f.isPlayer) floaters.push({ x: f.x, y: f.y - 132, t: 0, dur: .9, text: shownSkill, color: '#0f172a' });
+    rings.push({ x: f.x + f.facing * 30, y: f.y - 62, t: 0, dur: .3, heavy: true });
+    switch (w.id) {
+      case 'fist': // 0.78 秒内 6 记快拳
+        f.skillState = { id: 'fist', t: 0, dur: .78, tick: 0, hits: 0 };
+        SFX.swap();
+        break;
+      case 'sword': { // 远程穿透剑气
+        const y = f.y - 66;
+        projectiles.push({
+          x: f.x + f.facing * 44, y, vx: f.facing * 1050, vy: 0, gravity: 0,
+          dmg: 30 * f.dmgMult, knock: 300, heavy: true,
+          owner: f, type: 'wave', life: 1.1, color: '#cbd5e1', skill: true, burst: true,
+        });
+        dust(f.x + f.facing * 48, y, 10, '#e2e8f0');
+        shake = Math.max(shake, 5); SFX.swing('sword');
+        break;
+      }
+      case 'spear': { // 使用充能满时已抽取并锁定的技能，释放后重新抽取
+        const combo = f.skillPick.spear === 'combo';
+        f.skillState = combo
+          ? { id: 'spearCombo', t: 0, dur: .72, tick: 0, hits: 0 }
+          : { id: 'spear', t: 0, dur: .42, hit: false };
+        if (!combo) f.vx = f.facing * 1050;
+        rerollSkill(f, w);
+        SFX.slide();
+        break;
+      }
+      case 'bow': { // 箭雨 / 传送箭（充能时已抽取并锁定）
+        const y = f.y - 66;
+        if (f.skillPick.bow === 'teleport') {
+          projectiles.push({
+            x: f.x + f.facing * 44, y, vx: f.facing * 1250, vy: -20, gravity: 150,
+            dmg: 24 * f.dmgMult, knock: 200, heavy: true,
+            owner: f, type: 'teleArrow', life: 1.2, color: '#a855f7', skill: true,
+            facing: f.facing, teleport: true,
+          });
+        } else {
+          for (let i = -2; i <= 2; i++) {
+            projectiles.push({
+              x: f.x + f.facing * 40, y, vx: f.facing * 980, vy: -12 + i * 58,
+              gravity: 150, dmg: 11 * f.dmgMult, knock: 150, heavy: false,
+              owner: f, type: 'bow', life: 1.5, color: '#c2410c', skill: true, burst: true,
+            });
+          }
+        }
+        rerollSkill(f, w);
+        SFX.swing('bow');
+        break;
+      }
+      case 'gun': // 0.58 秒内 8 发速射
+        f.skillState = { id: 'gun', t: 0, dur: .58, tick: 0, shots: 0 };
+        break;
+      case 'disc': { // 回旋风暴 / 多重投掷（充能时已抽取并锁定）
+        if (f.skillPick.disc === 'multi') {
+          f.skillState = { id: 'discMulti', t: 0, dur: .5, tick: 0, throws: 0 };
+        } else {
+          spawnDisc(f, null, true);
+        }
+        rerollSkill(f, w);
+        break;
+      }
+      case 'saber': { // 电击 / 投掷双光剑（充能时已抽取并锁定）
+        if (f.skillPick.saber === 'throw') {
+          spawnSaberThrow(f);
+        } else {
+          f.skillState = { id: 'saberShock', t: 0, dur: .45, hit: false, arcs: 0 };
+        }
+        rerollSkill(f, w);
+        break;
+      }
+      case 'plasma': // 连发：0.72 秒内连续射出三颗能量弹
+        f.skillState = { id: 'plasmaBurst', t: 0, dur: .72, tick: .06, shots: 0 };
+        break;
+    }
+    // 技能霸体：出手期间挨打不会被打散，韧性削光才破招（越慢的技能越抗打）
+    if (f.skillState) f.skillState.poise = SKILL_POISE[f.skillState.id] || 22;
+    return true;
+  }
+  function updateSkill(f, dt) {
+    const s = f.skillState;
+    if (!s) return;
+    s.t += dt;
+    if (s.id === 'fist') {
+      f.vx = lerp(f.vx, f.facing * 150, 1 - Math.exp(-dt * 12));
+      while (s.hits < 6 && s.t >= s.tick) {
+        s.tick += .125; s.hits++;
+        let hit = false;
+        for (const t of foes(f)) {
+          const fwd = (t.x - f.x) * f.facing;
+          if (fwd > -12 && fwd < 88 && Math.abs(f.y - t.y) < 100) {
+            dealHit(f, t, 7 * f.dmgMult, 110, false, t.x, t.y - 60);
+            hit = true;
+          }
+        }
+        if (!hit) sparks(f.x + f.facing * 56, f.y - 64, f.facing, 3, '#cbd5e1');
+        SFX.swing('fist');
+      }
+    } else if (s.id === 'spear') {
+      if (!s.hit) {
+        for (const t of foes(f)) {
+          const fwd = (t.x - f.x) * f.facing;
+          if (fwd > -24 && fwd < 112 && Math.abs(f.y - t.y) < 110) {
+            s.hit = true;
+            dealHit(f, t, 30 * f.dmgMult, 430, true, t.x, t.y - 58);
+          }
+        }
+      }
+      if (f.grounded) dust(f.x, f.y, 2, '#cbd5e1');
+    } else if (s.id === 'spearCombo') {
+      // 连环戳刺：持续前移，每 0.12s 戳一次，可多次命中
+      f.vx = lerp(f.vx, f.facing * 320, 1 - Math.exp(-dt * 14));
+      while (s.hits < 6 && s.t >= s.tick) {
+        s.tick += .12; s.hits++;
+        let hit = false;
+        for (const t of foes(f)) {
+          const fwd = (t.x - f.x) * f.facing;
+          if (fwd > -18 && fwd < 138 && Math.abs(f.y - t.y) < 108) {
+            dealHit(f, t, 12 * f.dmgMult, 90, false, t.x, t.y - 58);
+            hit = true;
+          }
+        }
+        if (!hit) sparks(f.x + f.facing * 72, f.y - 62, f.facing, 3, '#b45309');
+        SFX.swing('spear');
+      }
+      if (f.grounded) dust(f.x, f.y, 1, '#cbd5e1');
+    } else if (s.id === 'gun') {
+      while (s.shots < 8 && s.t >= s.tick) {
+        s.tick += .07; s.shots++;
+        const w = f.weapon;
+        projectiles.push({
+          x: f.x + f.facing * 42, y: f.y - 62 + rand(-3, 3),
+          vx: f.facing * w.projSpeed, vy: rand(-32, 32), gravity: 0,
+          dmg: 7 * f.dmgMult, knock: 80, heavy: false,
+          owner: f, type: 'gun', life: 1.4, color: '#475569', skill: true, burst: true,
+        });
+        shake = Math.max(shake, 3); SFX.swing('gun');
+      }
+    } else if (s.id === 'discMulti') {
+      // 连续投出三个普通飞盘，间隔 .14s；每个都独立去程/回程与二次命中
+      while (s.throws < 3 && s.t >= s.tick) {
+        s.tick += .14; s.throws++;
+        spawnDisc(f, { dmg: f.weapon.damage, knock: f.weapon.knock, range: f.weapon.range }, false);
+      }
+    } else if (s.id === 'saberShock') {
+      // 电击：前方电弧，命中造成伤害并麻痹 2 秒
+      while (s.arcs < 3 && s.t >= .06 + s.arcs * .1) {
+        s.arcs++;
+        sparks(f.x + f.facing * 92, f.y - 62, f.facing, 7, '#a5f3fc');
+        SFX.swing('saber');
+        shake = Math.max(shake, 4);
+      }
+      if (!s.hit && s.t >= .1) {
+        s.hit = true;
+        for (const t of foes(f)) {
+          const fwd = (t.x - f.x) * f.facing;
+          if (fwd > -34 && fwd < 158 && Math.abs(t.y - f.y) < 118) {
+            const hp0 = t.hp;
+            dealHit(f, t, 14 * f.dmgMult, 140, false, t.x, t.y - 58, true);
+            if (t.hp < hp0 && !t.dead) paralyze(t, 1.2);
+          }
+        }
+      }
+    } else if (s.id === 'plasmaBurst') {
+        // 连发：三颗能量弹，轻微纵向散布，可分别爆炸叠加
+        while (s.shots < 3 && s.t >= s.tick) {
+          s.tick += .2; s.shots++;
+          spawnPlasma(f, {
+            dmg: 15 * f.dmgMult, knock: 330, skill: true, life: 1.02,
+            speed: 780, vy: (s.shots - 2) * 30,
+          });
+        }
+      }
+    if (s.t >= s.dur) f.skillState = null;
+  }
+
+  function handlePlayerInput(f, dt) {
+    // 局末阶段不再接受操作，避免结算期间继续攻击/移动
+    if (gameState !== 'playing') return;
+    // 双光剑：长按攻击键切换形态（短按仍是普通攻击），一次长按只切换一次
+    if (f.weapon.id === 'saber' && f.hitstun <= 0 && f.stunT <= 0) {
+      if (keys['j']) {
+        f.saberHoldT += dt;
+        if (f.saberHoldT >= .34 && !f.saberHoldUsed) {
+          f.saberHoldUsed = true;
+          toggleSaberForm(f);
+        }
+      } else {
+        f.saberHoldT = 0; f.saberHoldUsed = false;
+      }
+    } else {
+      f.saberHoldT = 0; f.saberHoldUsed = false;
+    }
+    // 格挡：按住 F / Shift，按下瞬间开启弹反窗口。
+    // 双光剑双刃轮转，按下时的窗口明显更长（.14 -> .26），举着剑也会周期性再刷出短窗口，
+    // 不必卡死在按下那一帧才有机会拨开来招
+    const saberDual = f.weapon.id === 'saber' && saberFormOf(f) === 'dual';
+    const guardWin = f.weapon.id === 'saber' ? (saberDual ? .26 : .18) : .14;
+    if ((consume('f') || consume('shift')) && f.blockCd <= 0 && f.hitstun <= 0 && f.slideT <= 0 && !f.attack && !f.skillState) {
+      f.parryT = guardWin;
+      f.saberPulseT = saberDual ? .5 : 0;
+      if (saberDual) f.blockFlash = Math.max(f.blockFlash, .24);
+    }
+    f.blocking = !!(keys['f'] || keys['shift']) && f.blockCd <= 0 && f.hitstun <= 0 && f.slideT <= 0 && !f.attack && !f.skillState;
+    // 双光剑：持续举剑时每 0.62s 刷一次 0.12s 的弹反窗口（双刃轮转的节拍）
+    if (f.blocking && saberDual) {
+      f.saberPulseT = Math.max(0, f.saberPulseT - dt);
+      if (f.parryT <= 0 && f.saberPulseT <= 0) {
+        f.parryT = .14; f.saberPulseT = .5;
+        f.blockFlash = Math.max(f.blockFlash, .2);
+      }
+    } else if (!f.blocking) {
+      f.saberPulseT = 0;
+    }
+    // 普通对战锁定武器：数字键无效（仍消耗按键避免残留）
+    for (let i = 0; i < WEAPONS.length; i++) {
+      const c = consume(String(i + 1));
+      if (c && !f.fixedWeapon) switchWeapon(f, i);
+    }
+    if (consume('j')) requestAttack(f, 'light');
+    if (consume('k')) requestAttack(f, 'heavy');
+    if (consume('l')) useSkill(f);
+
+    if ((consume('w') || consume('arrowup') || consume(' ')) && f.grounded && f.slideT <= 0 && f.hitstun <= 0) {
+      f.vy = -545; f.grounded = false; SFX.jump(); dust(f.x, f.y, 8, '#94a3b8');
+    }
+    if ((consume('s') || consume('arrowdown')) && f.grounded && f.slideCd <= 0 && !f.attack && f.hitstun <= 0) {
+      f.slideT = .5; f.slideCd = 1.3; f.vx = f.facing * 940;
+      f.pose = slidePose(); // 立刻摆出头朝后的姿态，不留过渡帧
+      SFX.slide(); dust(f.x, f.y, 14, '#cbd5e1');
+    }
+    if (f.blocking) {
+      // 格挡时原地不动，但可以左右转身：正面判定看朝向，
+      // 不许转身的话对手绕到背后就只能白挨（多人包夹时尤其致命）
+      const turn = (keys['d'] || keys['arrowright'] ? 1 : 0) - (keys['a'] || keys['arrowleft'] ? 1 : 0);
+      if (turn) f.facing = turn;
+      f.vx = lerp(f.vx, 0, 1 - Math.exp(-dt * 18));
+    } else if (f.slideT <= 0 && !f.attack && f.hitstun <= 0 && !(f.skillState && f.skillState.id !== 'gun')) {
+      const dir = (keys['d'] || keys['arrowright'] ? 1 : 0) - (keys['a'] || keys['arrowleft'] ? 1 : 0);
+      // 冰面：加速与刹车都变慢，起步与急停会滑一段
+      const grip = onIce(f) ? .3 : 1;
+      f.vx = lerp(f.vx, dir * 262, 1 - Math.exp(-dt * (dir ? 15 : 11) * grip));
+      if (dir) f.facing = dir;
+    }
+  }
+
+  // ---------- AI ----------
+  // 脚下踩着的平台（站在地面上时返回 null）
+  function platUnderFoot(f) {
+    for (const p of plats) {
+      if (Math.abs(p.y - f.y) > 4) continue;
+      if (f.x > p.x - 10 && f.x < p.x + p.w + 10) return p;
+    }
+    return null;
+  }
+
+  // 平台下方的落点是否安全：会踩进缺口、岩浆或通电地板就不往那边跳
+  function safeDropX(x) {
+    if (inPit(x)) return false;
+    if (zoneType === 'lava' || zoneType === 'shock') {
+      for (const z of zones) if (x > z.x - 30 && x < z.x + z.w + 30) return false;
+    }
+    return true;
+  }
+
+  // 目标在下方（自己站在平台上）：走到最近的平台边缘跳下去。
+  // 没有这一步时 AI 只会一直悬在目标头顶左右横挪，看起来像卡在平台上
+  function aiDescend(f, target) {
+    if (!f.grounded || f.attack || f.hitstun > 0 || f.slideT > 0 || f.blocking) return 0;
+    if (target.y < f.y + 48) { f.aiDropDir = 0; return 0; }
+    const p = platUnderFoot(f);
+    if (!p) { f.aiDropDir = 0; return 0; }
+    // 下台方向一旦选定就锁定，直到真的离开这块平台：
+    // 否则走到台中间会因目标 x 在左右两侧而反复改向，仍是原地磨蹭
+    if (!f.aiDropDir) {
+      const toL = f.x - p.x, toR = p.x + p.w - f.x;
+      const inside = target.x > p.x - 20 && target.x < p.x + p.w + 20;
+      f.aiDropDir = inside ? (toL < toR ? -1 : 1) : (target.x < f.x ? -1 : 1);
+    }
+    // 锁定的那一侧落点危险就换到另一侧；两侧都不安全（熔炉）也照下，追人优先
+    const edgeX = s => (s < 0 ? p.x - 22 : p.x + p.w + 22);
+    if (!safeDropX(edgeX(f.aiDropDir)) && safeDropX(edgeX(-f.aiDropDir))) f.aiDropDir = -f.aiDropDir;
+    return f.aiDropDir;
+  }
+
+  // 爬平台：只在头顶真有可踩的平台时才跳，否则 AI 会在空地上原地乱跳
+  function aiClimb(f, target) {
+    if (!f.grounded || f.attack || f.hitstun > 0 || f.aiJumpCd > 0) return false;
+    if (target.y > f.y - 46) return false;
+    for (const p of plats) {
+      if (p.y > f.y - 40 || p.y < target.y - 24) continue;   // 平台要在头顶、且不高于目标
+      if (f.x < p.x - 6 || f.x > p.x + p.w + 6) continue;
+      // 垂直起跳：不横移才不会冲过头，落点仍在这块平台的正上方
+      const nudge = f.x < p.x + 18 ? 40 : f.x > p.x + p.w - 18 ? -40 : 0;
+      f.vy = -545; f.vx = nudge; f.grounded = false; f.aiLadderT = .6; f.aiJumpCd = .55; return true;
+    }
+    // 头顶没有可踩的台子时交给 approach 先横移到平台下方，别原地乱跳
+    return false;
+  }
+
+  // 地形应对：不站在伤害区里、不闷头冲进缺口，目标在高处就跳上去
+  function terrainSteer(f, target, dir) {
+    if (f.hitstun > 0) return dir;
+    if (aiClimb(f, target)) return dir;
+    const drop = aiDescend(f, target);
+    if (drop) return drop;
+    if (!zoneType) return dir;
+    if (!f.grounded || f.y < GROUND - 1.5) return dir;
+    if (zoneType === 'ice' || zoneType === 'wind' || zoneType === 'spring') return dir;
+    // 1) 脚下就是伤害区：先走出去（缺口的判定范围更窄，站边缘不算掉下去）
+    for (const z of zones) {
+      if (!inZone(f, z)) continue;
+      if (zoneType === 'pit' && !inPit(f.x)) continue;
+      if (zoneType === 'shock' && !shockLive() && shockCharge() < .7) continue;
+      const toL = f.x - z.x, toR = z.x + z.w - f.x;
+      // 站在岩浆 / 通电地板上还挥刀最亏：这一刀先收掉，走出去再打
+      if (zoneType === 'lava' || zoneType === 'shock') {
+        f.attack = null; f.buffer = 0; f.aiFleeT = .3;
+      }
+      return toL < toR ? -1 : 1;
+    }    // 2) 目标站在伤害区里钓鱼（岩浆中心、通电地板）：别为了追人一起泡进去，
+    //    停在外侧边缘等他自己出来；打得到就打，打不到就守
+    //    电地板的「安全窗口」内照常进去打，节奏是自己可控的
+    if (dir !== 0 && Math.sign(target.x - f.x) === dir) {
+      // 42 而不是贴边 20：全速跑过来靠摩擦停下还要滑二十几像素，留够刹车距离才不会蹭进岩浆
+      const nxt = f.x + dir * 42;
+      for (const z of zones) {
+        if (nxt < z.x - 10 || nxt > z.x + z.w + 10) continue;
+        if (zoneType === 'shock' && !shockLive() && shockCharge() < .55) continue;
+        const targetInside = target.x > z.x - 6 && target.x < z.x + z.w + 6;
+        if (!targetInside) continue;
+        return 0;
+      }
+    }
+    // 3) 前方就是危险区：贴着边缘来回走会像卡住，干脆跳过去
+    //    （目标就站在区里时别跳：跳过去只会落在同一片岩浆上）
+    if (dir !== 0) {
+      const ahead = f.x + dir * 56;
+      for (const z of zones) {
+        if (ahead < z.x - 24 || ahead > z.x + z.w + 24) continue;
+        if (zoneType === 'pit' && !inPit(ahead)) continue;
+        if (zoneType === 'shock' && !shockLive() && shockCharge() < .7) continue;
+        if (target.x > z.x - 6 && target.x < z.x + z.w + 6) continue;
+        if (f.aiJumpCd <= 0) {
+          f.vy = -560; f.grounded = false; f.aiJumpCd = .8;
+        }
+        return dir;
+      }
+    }
+    return dir;
+  }
+
+  // 同时贴身出手的敌人上限：4 个人一起上会把玩家锁死在硬直里，留出还手空间。
+  // 只有真贴到目标身边的近战才占名额，远处放箭/开枪的不挤占（否则后排永远不许出手）
+  function attackSlotsBusy(f, target) {
+    let n = 0;
+    for (const e of fighters) {
+      if (e === f || e.dead || e.team !== f.team) continue;
+      if (e.weapon.type === 'projectile' && target && Math.abs(e.x - target.x) > 220) continue;
+      if (e.attack || e.aiMode === 'attack' || e.skillState) n++;
+    }
+    return n >= 2;
+  }
+
+  // AI 选目标：锁定 1~2 秒，避免两个等距目标来回切换导致原地磨蹭；
+  // 权重偏向残血 / 施法中 / 站不稳的人——集火与打断比盲目追最近的人更有效
+  function aiPickTarget(f) {
+    if (f.aiTarget && f.aiTargetT > 0 && !f.aiTarget.dead) return f.aiTarget;
+    let best = null, bs = Infinity;
+    for (const t of foes(f)) {
+      let s = Math.hypot(t.x - f.x, (t.y - f.y) * .9);
+      s -= (1 - clamp(t.hp / t.maxHp, 0, 1)) * 150;   // 残血优先
+      if (t.hitstun > .16) s -= 90;                   // 已经站不稳，追上去能连
+      if (t.skillState) s -= 80;                      // 正在施法，近身就能破招
+      if (t.attack) s -= 35;                          // 出招中，绕侧面打
+      if (s < bs) { bs = s; best = t; }
+    }
+    f.aiTarget = best;
+    f.aiTargetT = rand(1.2, 2.2);
+    return best;
+  }
+
+  function handleAI(f, dt) {
+    if (gameState !== 'playing') return;
+    // 有队友之后对手不止玩家：按战术权重挑一个并锁定一会儿，而不是每帧追最近的
+    const target = aiPickTarget(f);
+    if (!target) { f.vx = lerp(f.vx, 0, 1 - Math.exp(-dt * 8)); return; }
+    const dx = target.x - f.x, d = Math.abs(dx);
+    // 多人包围：同一层的敌人在目标左右错开站位，不要四个人挤成一根柱子；
+    // 但贴到近处就该直冲目标，否则会为了踩住偏移点而反复进退（远程/近战都一样）
+    const flank = Math.abs(target.y - f.y) < 56 && d > 120 ? (f.aiSide || 0) * (f.aiGap || 0) : 0;
+    const aimDx = (target.x + flank) - f.x;
+    const diff = 1 + Math.min(wave - 1, 5) * .10;
+    // 朝向带死区：两人几乎在同一竖直线上时不要每帧翻面，否则看起来像原地左右转身
+    // 迎弹格挡期间锁住朝向，不然子弹从别的方向来时下一帧又被目标拽回去，等于背身举剑
+    if (!f.dead && f.hitstun <= 0 && !f.skillState && f.aiFaceLockT <= 0 && Math.abs(dx) > 12) f.facing = dx < 0 ? -1 : 1;
+    // 近战出招自带一段前冲：往前一步就是岩浆 / 通电地板时宁可不打，也不能把自己送进去
+    const lungeBad = hazardAt(f.x + f.facing * 42);
+
+    // 面对投射物时做 Z 字走位，避免直线被连续命中
+    f.aiZig -= dt;
+    if (f.aiZig <= 0) { f.aiZig = rand(.35, .7); f.aiZigSign = Math.random() < .18 ? -1 : 1; }
+
+    // 反应式防御：读所有对手的近战起手与飞行中的投射物（不限锁定目标）
+    if (f.aiReactCd <= 0 && f.hitstun <= 0 && !f.dead && !f.skillState && f.slideT <= 0) {
+      let evade = null, source = '', shot = null, meleeSrc = null;
+      // 手里有刀剑：读招比空手更早，容错也更高（举剑迎击本来就比闪避便宜）
+      const blade = f.weapon.type === 'melee' && f.weapon.id !== 'fist';
+      const saber = f.weapon.id === 'saber';
+      // 只对近战起手做读招；远程子弹要等真正飞过来才可能闪避
+      for (const t of foes(f)) {
+        const a = t.attack;
+        if (!a || a.weapon.type !== 'melee' || a.hit) continue;
+        const prog = a.t / a.dur;
+        // 双光剑读得更早也读得更晚：起手刚亮就举剑，剑锋扫到一半也来得及拨
+        if (prog <= (saber ? .10 : blade ? .14 : .18) || prog >= (saber ? .66 : .58)) continue;
+        const fwd = (f.x - t.x) * t.facing;
+        if (fwd > -10 && fwd < a.range + 22 && Math.abs(f.y - t.y) < 100) {
+          evade = a.type === 'heavy' ? 'jump' : 'slide'; source = 'melee'; meleeSrc = t; break;
+        }
+      }
+      if (!evade) {
+        for (const p of projectiles) {
+          if (!p.owner || p.owner.team === f.team) continue;
+          const closing = (f.x - p.x) * Math.sign(p.vx);
+          // 收窄反应窗口：不再在子弹还远时就提前开滑铲
+          if (closing > 0 && closing < (blade ? 210 : 100) && Math.abs(p.y - (f.y - 60)) < 66) {
+            evade = 'slide'; source = p.skill ? 'skill' : 'shot'; shot = p; break;
+          }
+        }
+      }
+      // 普通射击只有低概率被读招；技能弹幕才值得认真闪避
+      let chance = source === 'melee' ? Math.min(.72, .40 + (wave - 1) * .05)
+        : source === 'skill' ? Math.min(.68, .34 + (wave - 1) * .05)
+        : Math.min(.34, .12 + (wave - 1) * .025);
+      // 手里有刀剑时愿意迎弹：光剑格挡便宜又安全，比滑铲更值得做
+      if (shot && blade) chance = Math.max(chance, Math.min(.72, .42 + (wave - 1) * .05));
+      // 双光剑对近战：双刃轮转几乎总能举起来迎击，比空手/长兵器主动得多
+      if (source === 'melee' && saber) chance = Math.max(chance, .86);
+      if (evade && Math.random() < chance) {
+        // 正面近战有一定概率改为格挡（含弹反窗口），波次越高越常使用
+        let blockChance = source === 'melee' ? Math.min(.55, .28 + (wave - 1) * .04) : 0;
+        // 持刀剑时面对来弹优先格挡：双光剑几乎必定举剑，其余刀剑也能挡但没弹反
+        const missile = !!shot;
+        if (missile && blade) blockChance = f.weapon.id === 'saber' ? .95 : .68;
+        // 双光剑近战对刀：举剑迎击是首选，不再有 55% 的上限
+        if (!missile && saber) blockChance = .84;
+        if (blockChance > 0 && Math.random() < blockChance && f.grounded) {
+          f.blocking = true;
+          if (missile) {
+            // 格挡只认正面（判定看的是攻击者所在方向）：转身面对开枪的人，否则等于背身举剑
+            const ox = (shot.owner && shot.owner.x) || shot.x;
+            f.facing = Math.sign(ox - f.x) || f.facing;
+            const ttl = clamp(Math.abs(shot.x - f.x) / Math.max(140, Math.abs(shot.vx)), 0, .7);
+            f.aiBlockT = ttl + .2;
+            f.aiFaceLockT = f.aiBlockT;
+            // 双光剑：把弹反窗口卡在子弹飞到剑身上的那几帧，正面来弹拨回去；
+            // 不是每发都能拨中，拨不中就只是普通格挡（掉 22% 伤害），免得远程彻底失效
+            if (f.weapon.id === 'saber' && f.parryT <= 0 && Math.random() < .6) {
+              if (ttl <= .1) f.parryT = .14;
+              else f.aiParryT = ttl - .08;
+            }
+          } else {
+            let hold = rand(.35, .6);
+            if (saber && meleeSrc && meleeSrc.attack) {
+              // 近战对刀：弹反窗口要卡在对手剑锋扫到的那几帧。近战判定从起手的
+              // 29% 才开始，按下防御瞬间就开窗口的话，等真正挨打时窗口早已耗完
+              const ea = meleeSrc.attack;
+              const prog = clamp(ea.t / ea.dur, 0, 1);
+              const eta = Math.max(.02, (.30 - prog) * ea.dur);
+              const win = saberFormOf(f) === 'dual' ? .2 : .16;
+              f.aiParryT = Math.max(.01, eta - .06);
+              f.aiParryWin = win;
+              hold = eta + win + .16;
+              // 正面判定看朝向：转向挥剑的人并锁住，否则等于背身举剑
+              f.facing = Math.sign(meleeSrc.x - f.x) || f.facing;
+              f.aiFaceLockT = Math.max(f.aiFaceLockT, hold);
+              f.blockFlash = Math.max(f.blockFlash, .3);
+            } else {
+              f.parryT = Math.random() < .35 ? .14 : 0;
+            }
+            f.aiBlockT = hold;
+            f.blockCd = .5;
+          }
+        } else if (evade === 'jump' && f.grounded) { f.vy = -540; f.grounded = false; }
+        else if (f.grounded) { f.slideT = .52; f.vx = f.facing * 880; f.pose = slidePose(); SFX.slide(); }
+        f.aiReactCd = rand(.85, 1.5);
+        f.aiMode = 'wait';
+      }
+    }
+
+    f.aiThink -= dt;
+    if (f.aiThink <= 0 && f.hitstun <= 0 && !f.dead && !f.skillState && f.slideT <= 0) {
+      f.aiThink = rand(.10, .22) / diff;
+      const r = Math.random();
+      const melee = f.weapon.type === 'melee';
+      const st = weaponStats(f);
+      // 远程武器按自身射程拉开距离：弓/枪站远处点，飞盘贴中距离
+      const preferred = melee ? st.range * .78 : clamp(st.range * .55, 210, 430);
+      const hurt = f.hp / f.maxHp < .34;
+      const busy = attackSlotsBusy(f, target);
+      const reach = melee ? st.range * 1.28 : 700;
+      // 破绽：对手挥空、正在施法、被打到站不稳，或者背对着自己
+      const behind = (f.x - target.x) * target.facing < 0;
+      const opening = target.whiffT > 0 || target.hitstun > .2 || !!target.skillState || (behind && d < st.range);
+      // 两人不在同一高度（谁站在平台上）：先追到同一层，否则会在平台边上原地后退/空挥
+      if (Math.abs(f.y - target.y) > 56) f.aiMode = 'approach';
+      else if (d > preferred * 1.12) f.aiMode = 'approach';
+      // 远程被近战贴身：枪口就在脸上，能开火就先轰一发把对手推开；炮还没冷却才拉开距离
+      else if (!melee && d < preferred * .62) {
+        f.aiMode = f.atkCooldown <= 0 && Math.random() < .88 ? 'attack' : 'retreat';
+      }
+      else if (melee && d < (hurt ? 74 : 48)) f.aiMode = 'retreat';
+      // 格挡成功 → 立刻反击；抓破绽 / 打中后的压制窗口 → 主动接上
+      else if (f.aiCounterT > 0 && !busy && d < reach) f.aiMode = 'attack';
+      else if (opening && !busy && d < reach) f.aiMode = 'attack';
+      else if (f.aiPressT > 0 && !busy && d < (melee ? st.range * .98 : 720)) f.aiMode = 'attack';
+      else if (r < .70) f.aiMode = busy ? 'wait' : 'attack';
+      else if (r < .77) f.aiMode = 'jump';
+      else if (r < .85) f.aiMode = 'slide';
+      else f.aiMode = 'wait';
+
+      // 技能：充能完成后按武器特性与距离择机释放；对手有破绽时几乎必放（打得中）
+      const sure = target.hitstun > .18 || target.whiffT > 0 || (behind && d < 320);
+      if (skillReady(f) && f.aiFleeT <= 0 && !lungeBad && Math.random() < (sure ? .95 : Math.min(.85, .35 + (wave - 1) * .06))) {
+        const w = f.weapon.id;
+        const want = w === 'fist' ? d < 96
+          : w === 'spear' ? (d > 70 && d < 280)
+          : w === 'sword' ? (d > 90 && d < 880)
+          : w === 'disc' ? (d > 150 && d < 720)
+          : w === 'saber' ? d < 260
+          : w === 'plasma' ? (d > 150 && d < 700)
+          : d > 190;
+        if (want && useSkill(f)) f.aiMode = 'wait';
+      }
+    }
+
+    let dir = 0;
+    if (f.aiMode === 'approach') {
+      // 水平上已经站到目标正上方/正下方时不再左右找位置，靠爬台/下台改变高度
+      dir = Math.abs(aimDx) < 18 ? 0
+        : Math.sign(aimDx) * (target.weapon.type === 'projectile' && d > 210 ? f.aiZigSign : 1);
+    } else if (f.aiMode === 'retreat') dir = -Math.sign(dx);
+    dir = terrainSteer(f, target, dir);
+    if (f.aiLadderT > 0) { f.aiLadderT = Math.max(0, f.aiLadderT - dt); dir = 0; }
+    if (!f.blocking && f.slideT <= 0 && !f.attack && f.hitstun <= 0 && !(f.skillState && f.skillState.id !== 'gun')) {
+      const spd = (d > 260 ? 300 : 255) * (f.weapon.type === 'projectile' ? .82 : 1) * (1 + Math.min(wave - 1, 10) * .02);
+      // 冰面与玩家同规则：起步和刹车都变慢
+      const grip = onIce(f) ? .3 : 1;
+      f.vx = lerp(f.vx, dir * spd, 1 - Math.exp(-dt * 10 * grip));
+    }
+    if (f.aiMode === 'jump' && f.grounded && !f.attack && !f.skillState && f.hitstun <= 0) {
+      f.vy = -525; f.grounded = false; f.aiMode = 'wait';
+    }
+    if (f.aiMode === 'slide' && f.grounded && f.slideT <= 0 && !f.attack && !f.skillState && f.hitstun <= 0) {
+      // 滑铲是一口气滑出去两百多像素，收不住：落点会进伤害区就别铲，不然是自己把自己送进岩浆
+      const land = f.x + f.facing * 240;
+      const risky = hazardAt(land);
+      if (!risky) {
+        f.slideT = .55; f.vx = f.facing * 820; f.pose = slidePose(); f.aiMode = 'wait'; SFX.slide();
+      } else f.aiMode = 'wait';
+    }
+    if (f.aiMode === 'attack' && !f.skillState && f.hitstun <= 0 && f.aiFleeT <= 0 && !lungeBad) {
+      const reach = f.weapon.type === 'projectile' ? 680 : weaponStats(f).range * .94;
+      if (d < reach && f.atkCooldown <= 0) {
+        // 对手有破绽时上重击，平时以轻击连招为主（重击 DPS 更低，只用来打确定性机会）
+        const punish = target.whiffT > 0 || target.hitstun > .3;
+        // 远程被贴脸：用重击（击退更大）把对手推开，重新拉开射击距离
+        const pointBlank = f.weapon.type === 'projectile' && d < 150;
+        requestAttack(f, punish || pointBlank || Math.random() < .24 ? 'heavy' : 'light');
+        f.aiMode = 'wait';
+      } else if (d > reach) dir = Math.sign(dx);
+    }
+    // 冷却好了又在射程里就别再等随机决策：贴脸空等是最容易被抓的破绽
+    {
+      const inReach = f.weapon.type === 'projectile' ? 660 : weaponStats(f).range * .92;
+      if (!f.attack && !f.skillState && !f.blocking && !f.dead && f.hitstun <= 0 && f.aiFleeT <= 0 && !lungeBad &&
+          f.slideT <= 0 && f.atkCooldown <= 0 && d < inReach && Math.abs(f.y - target.y) < 70) {
+        const eager = f.aiPressT > 0 || f.aiCounterT > 0 || target.whiffT > 0 || target.hitstun > .15;
+        // 远程贴脸时优先开火，别一直退
+        const pressed = f.weapon.type === 'projectile' && d < 160;
+        // 近战仍受「同时贴身 2 人」限制，避免把目标锁死在硬直里
+        const capped = f.weapon.type === 'melee' && attackSlotsBusy(f, target);
+        if (!capped && (eager || pressed || Math.random() < .3)) {
+          requestAttack(f, (eager && Math.random() < .45) || (pressed && d < 120) ? 'heavy' : 'light');
+        }
+      }
+    }
+    // 空中补刀 / 补枪：跳过去、从平台跃下或后跳拉开时都能打一下
+    if (!f.grounded && f.vy > 60 && !f.attack && !f.skillState && !f.dead &&
+        f.hitstun <= 0 && f.atkCooldown <= 0 &&
+        Math.abs(dx) < (f.weapon.type === 'projectile' ? 420 : 120) && Math.abs(f.y - target.y) < 130) {
+      requestAttack(f, 'light');
+    }
+    // 远程被近战压住：后跳拉开距离，落地立刻能开火
+    if (f.aiMode === 'retreat' && f.grounded && f.weapon.type === 'projectile' && !f.attack &&
+        !f.skillState && f.hitstun <= 0 && f.aiJumpCd <= 0 && d < 140 && Math.random() < dt * 4) {
+      f.vy = -520; f.grounded = false; f.vx = -Math.sign(dx || 1) * 320; f.aiJumpCd = 1.3;
+    }
+    // 连招意图：收招前缓存下一击，波次越高越连贯
+    if (f.attack && f.attack.t / f.attack.dur > .38 && f.hitstun <= 0 && f.aiFleeT <= 0 && !lungeBad &&
+        Math.random() < Math.min(.9, .3 + wave * .06) * dt * 9) {
+      requestAttack(f, 'light');
+    }
+
+    // 双光剑：AI 按距离换形态，切换时自带击退与弹反
+    if (f.weapon.id === 'saber' && !f.skillState && f.hitstun <= 0 && f.stunT <= 0) {
+      f.aiToggleCd -= dt;
+      if (f.aiToggleCd <= 0) {
+        f.aiToggleCd = rand(1.8, 3.4);
+        const form = saberFormOf(f);
+        const wantSingle = d > 116;
+        if ((wantSingle && form === 'dual') || (!wantSingle && d < 74 && form === 'single')) {
+          if (toggleSaberForm(f)) f.aiMode = 'wait';
+        }
+      }
+    }
+
+    // 按距离智能换武器，而不是纯随机；普通对战锁定武器则不换
+    if (f.fixedWeapon) return;
+    f.aiSwitch -= dt;
+    if (f.aiSwitch <= 0) {
+      f.aiSwitch = rand(4.5, 7.5) / (1 + (wave - 1) * .03);
+      const wantProjectile = d > 290;
+      const smart = Math.random() < Math.min(.88, .55 + (wave - 1) * .05);
+      let idx = Math.floor(Math.random() * WEAPONS.length);
+      if (smart) {
+        const pool = WEAPONS.map((w, i) => ({ w, i }))
+          .filter(o => o.w !== f.weapon && (o.w.type === 'projectile') === wantProjectile);
+        if (pool.length) idx = pool[Math.floor(Math.random() * pool.length)].i;
+      }
+      switchWeapon(f, idx);
+    }
+  }
+
+  // ---------- 更新 ----------
+  // ---------- 机关效果 ----------
+  // 地面上的机关只在「站在地面上」（不含平台）时生效，平台可以当地形掩体用
+  const onFloor = (f, z) => f.grounded && f.y >= GROUND - 1.5 && inZone(f, z);
+  const onIce = f => zoneType === 'ice' && f.grounded && f.y >= GROUND - 1.5 && zones.some(z => inZone(f, z));
+
+  function hazardDamage(f, dmg, color, lift = 96) {
+    const hpBefore = f.hp;
+    f.hp = Math.max(0, f.hp - dmg);
+    // 战报：机关扣血只计入「承受」，没有攻击者可以背这份伤害
+    f.stats.taken += hpBefore - f.hp;
+    f.flash = Math.max(f.flash, .55);
+    floaters.push({ x: f.x + rand(-10, 10), y: f.y - lift, t: 0, dur: .8, text: '-' + Math.round(dmg), color });
+    // 机关致死：把战果记给死者的对手（观战或玩家缺席时可能没有，允许为 null）
+    if (f.hp <= 0) onDefeat(foes(f)[0] || null, f);
+  }
+
+  function fallIntoPit(f) {
+    const z = zones.find(q => inPit(f.x)) || zones[0];
+    if (!z) return;
+    const toL = f.x - z.x, toR = z.x + z.w - f.x;
+    const nx = clamp(toL < toR ? z.x - 52 : z.x + z.w + 52, 70, WORLD_W - 70);
+    f.x = nx; f.y = GROUND; f.vy = 0; f.vx = 0; f.grounded = true;
+    f.invuln = Math.max(f.invuln, 1.2);
+    f.attack = null; f.buffer = 0; f.skillState = null; f.slideT = 0; f.hazT = 0;
+    hazardDamage(f, 14, '#0ea5e9', 128);
+    rings.push({ x: nx, y: GROUND - 58, t: 0, dur: .35, heavy: true });
+    sparks(nx, GROUND - 58, 1, 12, '#94a3b8');
+    floaters.push({ x: nx, y: GROUND - 150, t: 0, dur: 1, text: '坠落', color: '#0f172a', big: true });
+    shake = Math.max(shake, 8);
+    SFX.pit();
+    if (f.isPlayer) SFX.hurt();
+  }
+
+  function applyTerrain(f, dt) {
+    if (!zoneType || f.dead || gameState !== 'playing') return;
+    if (zoneType === 'pit') { if (f.y > GROUND + 250) fallIntoPit(f); return; }
+    if (zoneType === 'ice' || zoneType === 'wind') return; // 冰面与强风在输入与物理里处理
+    if (!f.grounded || f.y < GROUND - 1.5) return;
+    // 只要踩进任一区域就累计；都不在才清零（避免另一个区域把累计值抹掉）
+    let touching = false;
+    for (const z of zones) {
+      if (!onFloor(f, z)) continue;
+      touching = true;
+      if (zoneType === 'lava') {
+        f.hazT += dt;
+        if (f.hazT >= .34) {
+          f.hazT = 0;
+          hazardDamage(f, 3.2, '#c2410c');
+          sparks(f.x, f.y - 14, 1, 5, '#fb923c');
+          if (f.isPlayer) SFX.sizzle();
+        }
+      } else if (zoneType === 'shock') {
+        if (!shockLive()) continue;
+        f.hazT += dt;
+        if (f.hazT >= .5) {
+          f.hazT = 0;
+          hazardDamage(f, 5, '#0284c7');
+          // 短暂电麻：不做整套麻痹表现，避免每 0.5 秒刷一大串特效
+          f.stunT = Math.max(f.stunT, .35);
+          f.attack = null; f.buffer = 0; f.skillState = null;
+          sparks(f.x, f.y - 42, 1, 6, '#a5f3fc');
+          SFX.zap();
+        }
+      } else if (zoneType === 'spring') {
+        f.hazT += dt;
+        if (f.hazT >= .2) {
+          f.hazT = 0;
+          f.vy = -880; f.grounded = false; f.squash = -.34; f.squashV = 0;
+          dust(f.x, f.y, 12, '#d6c6a6');
+          SFX.spring(); shake = Math.max(shake, 3);
+        }
+      }
+    }
+    if (!touching) f.hazT = 0;
+  }
+
+  function updateFighter(f, dt) {
+    f.st += dt;
+    f.hitstun = Math.max(0, f.hitstun - dt);
+    f.invuln = Math.max(0, f.invuln - dt);
+    f.hitStreakT = Math.max(0, f.hitStreakT - dt);
+    f.stunGraceT = Math.max(0, f.stunGraceT - dt);
+    if (f.hitStreakT <= 0) f.hitStreak = 0;
+    f.atkCooldown = Math.max(0, f.atkCooldown - dt);
+    f.slideCd = Math.max(0, f.slideCd - dt);
+    f.parryT = Math.max(0, f.parryT - dt);
+    f.blockCd = Math.max(0, f.blockCd - dt);
+    f.parryBoostT = Math.max(0, f.parryBoostT - dt);
+    f.blockFlash = Math.max(0, f.blockFlash - dt);
+    f.saberGuardT = Math.max(0, f.saberGuardT - dt);
+    f.saberToggleCd = Math.max(0, f.saberToggleCd - dt);
+    // 等离子炮：余热与后坐力缓慢回落，核心持续脉动
+    f.plasmaHeat = Math.max(0, f.plasmaHeat - dt * 1.5);
+    f.plasmaRecoil = Math.max(0, f.plasmaRecoil - dt * 6);
+    f.plasmaPhase += dt * (3 + f.plasmaHeat * 6);
+    // 麻痹：计时结束前无法行动，期间持续冒出电弧
+    if (f.stunT > 0) {
+      f.stunT = Math.max(0, f.stunT - dt);
+      if (Math.random() < dt * 14) sparks(f.x + rand(-18, 18), f.y - rand(18, 92), 1, 1, '#a5f3fc');
+    }
+    if (!f.isPlayer && f.aiBlockT > 0) {
+      f.aiBlockT = Math.max(0, f.aiBlockT - dt);
+      if (f.aiBlockT <= 0) f.blocking = false;
+    }
+    // 迎弹格挡的朝向锁定与延时弹反：等子弹快贴到剑身时再开窗口，早开就白费了
+    f.aiFaceLockT = Math.max(0, f.aiFaceLockT - dt);
+    if (f.aiParryT > 0) {
+      f.aiParryT = Math.max(0, f.aiParryT - dt);
+      if (f.aiParryT <= 0 && f.blocking) f.parryT = Math.max(f.parryT, f.aiParryWin || .14);
+    }
+    f.skillFlash = Math.max(0, f.skillFlash - dt);
+    f.armorFlash = Math.max(0, f.armorFlash - dt * 3.4);
+    f.aiReactCd = Math.max(0, f.aiReactCd - dt);
+    f.aiJumpCd = Math.max(0, f.aiJumpCd - dt);
+    f.aiFleeT = Math.max(0, f.aiFleeT - dt);
+    // 战术计时：破绽 / 反击 / 压制 / 目标锁定
+    f.whiffT = Math.max(0, f.whiffT - dt);
+    f.aiCounterT = Math.max(0, f.aiCounterT - dt);
+    f.aiPressT = Math.max(0, f.aiPressT - dt);
+    f.aiTargetT = Math.max(0, f.aiTargetT - dt);
+    for (const w of WEAPONS) if (f.skillCd[w.id] > 0) f.skillCd[w.id] = Math.max(0, f.skillCd[w.id] - dt);
+    f.buffer = Math.max(0, f.buffer - dt);
+    f.comboTimer -= dt;
+    if (f.comboTimer <= 0) f.comboStep = 0;
+    // 战报连击：2 秒内没有新命中就断连（history 保留 best）
+    if (f.stats.comboT > 0) {
+      f.stats.comboT -= dt;
+      if (f.stats.comboT <= 0) f.stats.combo = 0;
+    }
+    f.flash = Math.max(0, f.flash - dt * 4.5);
+    // 双光剑握持角插值：静止/移动时剑刃立成待战角度，攻击与技能时顺着手臂方向挥出
+    if (f.weapon.id === 'saber') {
+      const active = !!(f.attack || f.skillState);
+      f.saberAim = lerp(f.saberAim, active ? 0 : 1, 1 - Math.exp(-dt * 18));
+    } else {
+      f.saberAim = 0;
+    }
+    // 等离子炮握持角：待机时炮口抬平朝前，蓄力/开火时顺着手臂指出
+    if (f.weapon.id === 'plasma') {
+      const active = !!(f.attack || f.skillState);
+      f.plasmaAim = lerp(f.plasmaAim, active ? 0 : 1, 1 - Math.exp(-dt * 16));
+    } else {
+      f.plasmaAim = 0;
+    }
+
+    if (f.dead) {
+      f.respawnT -= dt;
+      f.vx *= Math.exp(-dt * 6);
+    } else {
+      if (f.hitstun <= 0 && f.stunT <= 0) {
+        if (f.isPlayer) handlePlayerInput(f, dt); else handleAI(f, dt);
+      }
+      if (f.slideT > 0) {
+        f.slideT -= dt;
+        f.vx *= Math.exp(-dt * 2.5);
+        f.slideDust = (f.slideDust || 0) - dt;
+        if (f.slideDust <= 0) { f.slideDust = .045; dust(f.x, f.y, 2, '#cbd5e1'); }
+      }
+      // 消费缓存输入：攻击冷却结束或前一段攻击收招时立即衔接
+      if (f.buffer > 0 && !f.attack && f.atkCooldown <= 0 && f.hitstun <= 0 && f.stunT <= 0 && f.slideT <= 0) {
+        const type = f.bufferType; f.buffer = 0;
+        requestAttack(f, type);
+      }
+      // 近战攻击时小幅前冲，保证连招能衔接
+      if (f.attack && f.attack.weapon.type === 'melee' && f.attack.t / f.attack.dur < .5) {
+        f.vx = lerp(f.vx, f.facing * 175, 1 - Math.exp(-dt * 14));
+      }
+      // 远程射击 / 等离子连发时站定：清掉奔跑惯性，避免边跑边射还继续向前滑
+      if ((f.attack && f.attack.weapon.type === 'projectile') ||
+          (f.skillState && f.skillState.id === 'plasmaBurst')) {
+        f.vx = lerp(f.vx, 0, 1 - Math.exp(-dt * 16));
+      }
+      updateAttack(f, dt);
+      updateSkill(f, dt);
+    }
+
+    // 物理（受击/倒地/麻痹时逐渐停下，避免被击飞后无限滑行）
+    if (f.hitstun > 0 || f.stunT > 0 || f.dead) f.vx *= Math.exp(-dt * 5);
+    // 主动起跳（离地且向上）时身体拉伸
+    if (f.wasGrounded && !f.grounded && f.vy < -300) {
+      f.squash = -.30; f.squashV = 0;
+    }
+    f.wasGrounded = f.grounded;
+    // 强风（竹林）：直接位移，不会被起步/刹车的速度插值抵消；双方同等受影响
+    if (zoneType === 'wind' && !f.dead) f.x += windDir * 70 * dt;
+    f.vy += 1520 * dt;
+    const y0 = f.y;
+    f.x += f.vx * dt; f.y += f.vy * dt;
+    if (f.x < 54) { f.x = 54; f.vx = 0; }
+    if (f.x > WORLD_W - 54) { f.x = WORLD_W - 54; f.vx = 0; }
+    // 落地：地面（缺口处不接住）与单向平台（只在从上方落下时踩住）
+    let landY = null;
+    if (f.vy >= 0) {
+      if (!inPit(f.x) && f.y >= GROUND) landY = GROUND;
+      for (const p of plats) {
+        if (f.x < p.x - 6 || f.x > p.x + p.w + 6) continue;
+        if (y0 <= p.y + 1.5 && f.y >= p.y && (landY === null || p.y < landY)) landY = p.y;
+      }
+    }
+    if (landY !== null) {
+      if (!f.grounded && f.vy > 180) {
+        dust(f.x, f.y, 8, '#cbd5e1');
+        // 落地冲击：下坠越快压缩越明显，并带轻微镜头震动
+        f.squash = Math.min(.42, f.vy / 2600);
+        f.squashV = -f.squash * 3;
+        shake = Math.max(shake, Math.min(6, f.vy / 130));
+        SFX.land(f.vy / 900);
+      }
+      f.y = landY; f.vy = 0; f.grounded = true;
+    } else f.grounded = false;
+    // 机关：岩浆 / 冰面 / 电地板 / 缺口 / 弹跳板
+    applyTerrain(f, dt);
+
+    // 状态判定
+    if (f.dead) f.state = 'dead';
+    // 技能霸体期间保持出手姿势：挨了轻击也继续把招式打完
+    else if (f.skillState) f.state = 'skill';
+    else if (f.hitstun > 0) f.state = 'hit';
+    else if (f.blocking) f.state = 'block';
+    else if (f.slideT > 0) f.state = 'slide';
+    else if (f.attack) f.state = 'attack';
+    else if (!f.grounded) f.state = f.vy < 0 ? 'jump' : 'fall';
+    else if (Math.abs(f.vx) > 28) f.state = 'run';
+    else f.state = 'idle';
+
+    // 脚步：跑动时按速度打节拍，玩家声大、敌人声小
+    f.stepT -= dt;
+    if (f.stepT <= 0 && f.grounded && f.state === 'run' && f.slideT <= 0 && !f.dead) {
+      SFX.step(f.isPlayer);
+      f.stepT = clamp(.36 - Math.abs(f.vx) / 1500, .17, .34);
+    }
+
+    // 骨骼姿态平滑过渡
+    let target;
+    if (f.state === 'dead') target = deadPose();
+    else if (f.state === 'hit') target = hitPose(f);
+    else if (f.state === 'block') target = blockPose(f);
+    else if (f.state === 'slide') target = slidePose();
+    else if (f.state === 'skill') target = skillPose(f);
+    else if (f.state === 'attack') target = attackPose(f);
+    else if (f.state === 'jump') target = jumpPose();
+    else if (f.state === 'fall') target = fallPose();
+    else if (f.state === 'run') target = runPose(f);
+    else target = idlePose(f);
+    // 姿态过渡按状态分级：攻击/受击最快，起跳滑铲其次，日常待机最柔
+    const poseRate = f.attack || f.skillState || f.state === 'hit' || f.state === 'block' ? 48
+      : f.state === 'jump' || f.state === 'fall' || f.state === 'slide' || f.state === 'dead' ? 34
+      : 17;
+    const rate = 1 - Math.exp(-dt * poseRate);
+    for (const k in target) f.pose[k] = lerp(f.pose[k], target[k], rate);
+    // 转身：渲染朝向平滑过渡，经过 0 时身体被压扁，像真的翻了个面
+    f.faceX = lerp(f.faceX, f.facing, 1 - Math.exp(-dt * 20));
+    if (Math.abs(f.faceX) < .12) f.faceX = (f.facing > 0 ? 1 : -1) * .12;
+    if (f.spawnFlash > 0) f.spawnFlash = Math.max(0, f.spawnFlash - dt);
+    // 残影采样：滑铲与高速击飞时每 45ms 留一格骨架
+    f.ghostT -= dt;
+    const wantGhost = !perfLow && (f.slideT > 0 || Math.abs(f.vx) > 470 || (f.hitstun > .18 && Math.abs(f.vx) > 280));
+    if (wantGhost && f.ghostT <= 0) {
+      f.ghostT = .045;
+      f.ghosts.push({
+        x: f.x, y: f.y, pose: Object.assign({}, f.pose), faceX: f.faceX,
+        slide: f.state === 'slide', life: .2, max: .2,
+      });
+      if (f.ghosts.length > 4) f.ghosts.shift();
+    }
+    for (let i = f.ghosts.length - 1; i >= 0; i--) {
+      f.ghosts[i].life -= dt;
+      if (f.ghosts[i].life <= 0) f.ghosts.splice(i, 1);
+    }
+    // 扇形刀光残影：出手后继续淡出 0.22 秒，快到看不见的一刀也能留下轨迹
+    if (f.slashFan) {
+      f.slashFan.t -= dt;
+      if (f.slashFan.t <= 0) f.slashFan = null;
+    }
+    // 落地压缩/起跳拉伸：阻尼弹簧回弹
+    f.squashV += (-f.squash * 260 - f.squashV * 22) * dt;
+    f.squash += f.squashV * dt;
+  }
+
+  function updateAttack(f, dt) {
+    const a = f.attack;
+    if (!a) return;
+    a.t += dt;
+    const p = a.t / a.dur;
+    // 等离子炮蓄力更久，蓄力期间能量向炮口汇聚
+    if (a.weapon.id === 'plasma' && !a.spawned && p > .12) {
+      if (Math.random() < dt * 34) {
+        const ang = rand(-Math.PI, Math.PI), r = rand(30, 54);
+        const mx = f.x + f.facing * 58, my = f.y - 62;
+        particles.push({
+          x: mx + Math.cos(ang) * r, y: my + Math.sin(ang) * r,
+          vx: -Math.cos(ang) * r * 4 - f.facing * 40, vy: -Math.sin(ang) * r * 4,
+          life: .18, max: .18, color: '#fca5a5', size: rand(1.4, 3), g: 0,
+        });
+      }
+    }
+    // 双光剑：剑锋扫过的主动帧本身就是弹反窗口——真正「挥在来招上」才拨得开，
+    // 早挥（还在起手）或晚挥（已经收招）都会照常挨打。拨中即免伤并震退对手，
+    // 这是双光剑短射程（72）低伤害（8）换来的对拼手段
+    if (a.weapon.id === 'saber' && !a.parryArmed && p >= .22 && saberFormOf(f) === 'dual') {
+      a.parryArmed = true;
+      f.parryT = Math.max(f.parryT, .11);
+      f.saberGuardT = Math.max(f.saberGuardT, .13);
+    }
+    const spawnAt = a.weapon.id === 'plasma' ? .62 : .40;
+    if (!a.spawned && a.weapon.type === 'projectile' && p >= spawnAt) {
+      a.spawned = true;
+      if (a.weapon.id === 'disc') spawnDisc(f, a, false);
+      else spawnProjectile(f, a);
+    }
+    if (!a.hit && a.weapon.type === 'melee' && p >= .29 && p <= .60) {
+      // 一次挥砍可以同时扫到多个对手（多敌人时前排一起吃伤害）
+      for (const t of foes(f)) {
+        const forward = (t.x - f.x) * f.facing;
+        const dy = Math.abs(f.y - t.y);
+        if (forward > -14 && forward < a.range && dy < 95 && !(t.slideT > 0 && a.type !== 'heavy')) {
+          a.hit = true;
+          dealHit(f, t, a.dmg, a.knock, a.type === 'heavy', f.x + f.facing * Math.min(forward, a.range), t.y - 54);
+        }
+      }
+    }
+    if (a.t >= a.dur) {
+      // 近战挥空：补一道风声，打没打中能听出来；同时留出一段破绽给对手抓
+      if (!a.hit && a.weapon.type === 'melee') {
+        SFX.whiff(a.weapon.id, f.isPlayer ? 1 : .55);
+        f.whiffT = .34;
+      }
+      f.attack = null;
+      if (f.buffer > 0 && f.comboTimer > 0) { const type = f.bufferType; f.buffer = 0; requestAttack(f, type); }
+    }
+  }
+
+  function spawnProjectile(f, a) {
+    const w = a.weapon;
+    const muzzleX = f.x + f.facing * 42, muzzleY = f.y - 62;
+    if (w.id === 'plasma') {
+      spawnPlasma(f, { dmg: a.dmg, knock: a.knock, vy: a.type === 'heavy' ? -18 : -4 });
+      return;
+    }
+    const sp = w.projSpeed * (a.type === 'heavy' ? .9 : 1);
+    projectiles.push({
+      x: muzzleX, y: muzzleY,
+      vx: f.facing * sp, vy: a.type === 'heavy' ? -40 : -10,
+      gravity: w.projGravity, dmg: a.dmg, knock: a.knock, heavy: a.type === 'heavy',
+      owner: f, type: w.id, life: 1.6, color: w.color,
+    });
+    dust(muzzleX, muzzleY, 5, '#f59e0b');
+    shake = Math.max(shake, w.id === 'gun' ? 7 : 2);
+  }
+
+  // ---------- 等离子炮：蓄力能量弹，命中/触地/抵达射程后爆炸 ----------
+  function spawnPlasma(f, o = {}) {
+    const dir = o.dir || f.facing;
+    const sp = o.speed || f.weapon.projSpeed || 730;
+    projectiles.push({
+      x: f.x + dir * 58, y: f.y - 62,
+      vx: dir * sp, vy: o.vy || 0, gravity: 0,
+      dmg: o.dmg || f.weapon.damage * f.dmgMult, knock: o.knock || f.weapon.knock,
+      heavy: true, owner: f, type: 'plasma', life: o.life || .98,
+      color: '#dc2626', skill: !!o.skill, burst: true,
+      explodeR: o.explodeR || 126, trail: 0, spin: 0,
+    });
+    sparks(f.x + dir * 62, f.y - 62, dir, 6, '#fca5a5');
+    f.plasmaHeat = 1;
+    f.plasmaRecoil = 1;
+    shake = Math.max(shake, 5);
+    SFX.swing('plasma');
+  }
+
+  // 范围爆炸：中心伤害最高，边缘衰减；击退方向以爆点为准向外推
+  function explodePlasma(p) {
+    const R = p.explodeR || 126;
+    rings.push({ x: p.x, y: p.y, t: 0, dur: .42, heavy: true, radius: R * .92 });
+    rings.push({ x: p.x, y: p.y, t: 0, dur: .6, heavy: false, radius: R * 1.08 });
+    for (let i = 0; i < 22; i++) {
+      const a = rand(0, Math.PI * 2), sp = rand(120, 520);
+      particles.push({
+        x: p.x, y: p.y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - rand(20, 120),
+        life: rand(.22, .6), max: .6, color: i % 3 ? '#f87171' : '#fde68a', size: rand(2, 5), g: 360,
+      });
+    }
+    shake = Math.max(shake, 15);
+    hitstop = Math.max(hitstop, .05);
+    SFX.boom();
+    // 爆炸范围内所有对手一起吃伤害（多敌人时一发可以炸到一片）
+    for (const t of foes(p.owner)) {
+      const dx = t.x - p.x, dy = (t.y - 52) - p.y;
+      const d = Math.hypot(dx, dy);
+      if (d > R + 26) continue;
+      // 距爆心 36px 内满伤，边缘衰减到 45%
+      const falloff = clamp(1 - Math.max(0, d - 36) / (R + 26 - 36) * .55, .45, 1);
+      dealHit(p.owner, t, p.dmg * falloff, p.knock * (0.7 + .3 * falloff), true, p.x, p.y, true);
+      if (!t.dead) {
+        // 覆盖 dealHit 按攻击者朝向的击退，改为从爆心向外推
+        const dir = Math.sign(t.x - p.x) || p.owner.facing;
+        t.vx = dir * p.knock * (0.7 + .3 * falloff) * 0.9;
+        t.vy = Math.min(t.vy, -210);
+      }
+    }
+  }
+
+  // ---------- 飞盘：去程 → 回程 / 技能版左右反弹 ----------
+  function spawnDisc(f, a, isSkill) {
+    const sp = isSkill ? 1220 : f.weapon.projSpeed;
+    const dir = f.facing;
+    projectiles.push({
+      x: f.x + dir * 42, y: f.y - 62,
+      vx: dir * sp, vy: 0, gravity: 0,
+      dmg: (isSkill ? 10 : a.dmg) * f.dmgMult,
+      knock: isSkill ? 170 : a.knock,
+      heavy: false, owner: f,
+      type: isSkill ? 'discSkill' : 'disc',
+      life: isSkill ? 6 : 2.5,
+      color: isSkill ? '#f59e0b' : '#0ea5e9',
+      skill: !!isSkill, burst: true, spin: 0, returned: false,
+      disc: {
+        phase: 'out', speed: sp, dir,
+        originX: f.x, baseY: f.y - 62,
+        maxDist: isSkill ? Infinity : a.range,
+        bounces: 0, maxBounces: isSkill ? 3 : 0,
+        hitOut: false, hitBack: false, hitCd: 0,
+      },
+    });
+    SFX.swing('sword');
+  }
+  // ---------- 双光剑投掷：合并成双刃、旋转飞出后回手，去程/回程各命中一次 ----------
+  function spawnSaberThrow(f) {
+    const dir = f.facing, sp = 980;
+    projectiles.push({
+      x: f.x + dir * 44, y: f.y - 62,
+      vx: dir * sp, vy: 0, gravity: 0,
+      dmg: 24 * f.dmgMult, knock: 300,
+      heavy: true, owner: f, type: 'saberThrow',
+      life: 3, color: '#22d3ee', skill: true, burst: true, spin: 0, returned: false,
+      disc: {
+        phase: 'out', speed: sp, dir,
+        originX: f.x, baseY: f.y - 62,
+        maxDist: 420,
+        bounces: 0, maxBounces: 0,
+        hitOut: false, hitBack: false, hitCd: 0,
+      },
+    });
+    sparks(f.x + dir * 46, f.y - 62, dir, 10, '#67e8f9');
+    shake = Math.max(shake, 5);
+    SFX.swing('saber');
+  }
+  // 麻痹：2 秒内无法行动，可被攻击但不打断计时以外的东西
+  function paralyze(f, secs) {
+    if (f.dead) return;
+    f.stunT = Math.max(f.stunT, secs);
+    f.blocking = false; f.parryT = 0;
+    f.attack = null; f.buffer = 0; f.skillState = null;
+    f.vx = 0;
+    rings.push({ x: f.x, y: f.y - 58, t: 0, dur: .32, heavy: true });
+    sparks(f.x, f.y - 58, 1, 12, '#fde68a');
+    sparks(f.x, f.y - 40, -1, 8, '#a5f3fc');
+    floaters.push({ x: f.x, y: f.y - 136, t: 0, dur: 1.1, text: `麻痹 ${secs}s`, color: '#b45309', big: true });
+  }
+  function updateDisc(p, dt) {
+    const d = p.disc;
+    d.hitCd = Math.max(0, d.hitCd - dt);
+    p.spin += dt * (d.phase === 'out' ? 24 : -28);
+    p.y = d.baseY; // 飞盘水平飞行
+    if (d.phase === 'out') {
+      p.x += p.vx * dt;
+      // 所有飞盘碰到地图左右边缘都会反弹
+      if (p.x < 42 || p.x > WORLD_W - 42) {
+        p.x = clamp(p.x, 42, WORLD_W - 42);
+        p.vx = -p.vx; d.bounces++;
+        sparks(p.x, p.y, Math.sign(p.vx), 6, d.maxBounces > 0 ? '#fbbf24' : '#bae6fd');
+        shake = Math.max(shake, 3);
+        if (d.maxBounces > 0 && d.bounces >= d.maxBounces) d.phase = 'back';
+      }
+      // 普攻飞盘飞够距离后回程；技能飞盘靠反弹次数结束
+      if (d.maxBounces === 0 && Math.abs(p.x - d.originX) >= d.maxDist) {
+        d.phase = 'back';
+        p.vx = -Math.sign(p.vx) * d.speed * .8;
+      }
+    } else {
+      const dx = p.owner.x - p.x;
+      p.vx = Math.sign(dx) * Math.max(d.speed * .72, Math.abs(dx) * 6);
+      p.x += p.vx * dt;
+      if (Math.abs(dx) < 26) {
+        p.returned = true;
+        dust(p.owner.x, p.owner.y - 58, 6, '#bae6fd');
+      }
+    }
+  }
+
+  // 局末结算：玩家倒下 = 落败；全部敌人倒下 = 胜利。只结算一次
+  function resolveRound(winner, target) {
+    if (roundResolved) return;
+    roundResolved = true;
+    roundWinner = winner;
+    const fx = target ? target.x : HOME_X();
+    const fy = target ? target.y : GROUND;
+    if (winner === 'player') {
+      playerWins++;
+      score += 200 * wave;
+      floaters.push({ x: fx, y: fy - 104, t: 0, dur: 1.3, text: '我方 +1', color: '#16a34a', big: true });
+    } else {
+      enemyWins++;
+      floaters.push({ x: fx, y: fy - 104, t: 0, dur: 1.3, text: '敌方 +1', color: '#dc2626', big: true });
+    }
+    // 冻结战斗输入，用 0.9s 播放击倒表现，再弹出局末结算
+    hitstop = 0;
+    roundEndT = .9;
+    gameState = 'roundEnd';
+  }
+
+  // 击败判定：倒下一个不一定是本局结束（多敌人时清完才算赢）
+  function onDefeat(attacker, target) {
+    if (target.dead) return;
+    if (attacker && attacker !== target) attacker.stats.kills++;
+    target.dead = true; target.state = 'dead'; target.attack = null; target.skillState = null;
+    target.respawnT = 1.7;
+    // 沿攻击来向飞出；机关致死（无攻击者）就朝背向场地中心的方向倒
+    const dir = attacker ? (Math.sign(target.x - attacker.x) || attacker.facing)
+      : Math.sign(target.x - WORLD_W / 2) || 1;
+    target.vy = -330; target.vx = dir * 300;
+    SFX.kill(); shake = 22;
+    if (roundResolved) return;
+    // 击倒对面才算战果；同归于尽的极端情况交给后续队伍判定
+    if (target.team === 1) {
+      score += 120 * wave;
+      floaters.push({ x: target.x, y: target.y - 100, t: 0, dur: 1.1, text: '击倒!', color: '#b45309', big: true });
+    }
+    // 一方全灭才结算：我方倒完 = 落败，敌方倒完 = 胜利
+    if (aliveOf(target.team).length === 0) resolveRound(target.team === 0 ? 'enemy' : 'player', target);
+  }
+
+  // 结算缓冲结束：显示局末界面。比分只读结算标记，不在此处再次累加
+  function finishRound() {
+    if (gameState !== 'roundEnd') return;
+    gameState = 'over';
+    SFX.round(roundWinner === 'player');
+    paused = false;
+    const title = document.getElementById('roundTitle');
+    title.innerHTML = roundWinner === 'player' ? '本局<em>胜利</em>' : '本局<em>落败</em>';
+    document.getElementById('roundTag').classList.toggle('win', roundWinner === 'player');
+    title.classList.toggle('win', roundWinner === 'player');
+    document.getElementById('roundTag').textContent =
+      roundWinner === 'player' ? 'ROUND WIN · 我方得分 +1' : 'ROUND LOSE · 敌方得分 +1';
+    document.getElementById('playerScore').textContent = String(playerWins);
+    document.getElementById('enemyScore').textContent = String(enemyWins);
+    document.getElementById('roundNote').textContent =
+      `${MODES[gameMode].title} · 第 ${wave} 局 · 最高连击 ${bestCombo}`;
+    renderRoundStats();
+    document.getElementById('overScreen').classList.remove('hidden');
+  }
+
+  // 结算战报：逐人总伤害与占比，外加承受 / 击倒 / 命中率 / 格挡弹反 / 最高连击。
+  // 全部数字取自本局 fighter.stats；伤害最高者（并列则一并）加金色标记
+  function renderRoundStats() {
+    const host = document.getElementById('roundStatRows');
+    if (!host) return;
+    const rows = fighters
+      .filter(f => f.stats)
+      .map(f => ({ f, s: f.stats }))
+      .sort((a, b) => b.s.dmg - a.s.dmg || b.s.kills - a.s.kills || a.f.name.localeCompare(b.f.name));
+    const total = rows.reduce((n, r) => n + r.s.dmg, 0);
+    // 并列判断按显示出来的整数伤害走，四舍五入后一样就是并列
+    const peak = rows.length ? Math.round(rows[0].s.dmg) : 0;
+    // 占比用最大余数法取整：每一行都是整数百分比，合起来正好 100
+    const raw = rows.map(r => (total > 0 ? r.s.dmg / total * 100 : 0));
+    const pct = raw.map(v => Math.floor(v));
+    if (total > 0) {
+      let left = 100 - pct.reduce((a, b) => a + b, 0);
+      const order = raw.map((v, i) => [v - Math.floor(v), i]).sort((a, b) => b[0] - a[0]);
+      for (let k = 0; k < order.length && left > 0; k++, left--) pct[order[k][1]]++;
+    }
+
+    host.innerHTML = rows.map(({ f, s }, i) => {
+      const dmg = Math.round(s.dmg);
+      // 分量条长度直接等于占比，和右边的百分比数字一致
+      const width = clamp(pct[i], 0, 100);
+      const mvp = peak > 0 && dmg === peak;
+      // 技能是多段命中（一段技能只算一次出手），命中率可能超过 100%，封顶后更直观
+      const acc = s.swings > 0 ? Math.min(100, Math.round(s.hits / s.swings * 100)) : null;
+      const accTxt = acc === null ? '—' : `${acc}%`;
+      const guard = s.parries > 0 ? `格挡 ${s.blocks} · 弹反 ${s.parries}` : `格挡 ${s.blocks}`;
+      // 非锁定武器模式中途会换武器：取本局打出伤害最多的那把作为「主用」
+      const byList = Object.entries(s.by || {}).sort((a, b) => b[1] - a[1]);
+      const w = byList.length ? (WEAPONS.find(x => x.id === byList[0][0]) || f.weapon) : f.weapon;
+      const wpTip = byList.length > 1 ? `本局换过 ${byList.length} 把武器，主用 ${w.name}` : `本局武器：${w.name}`;
+      return `<div class="dc-row${mvp ? ' mvp' : ''}">` +
+        `<span class="dc-name"><i style="--ec:${f.color}"></i><span class="dc-nm">${f.name}</span>` +
+          `<span class="dc-team${f.team === 1 ? ' foe' : ''}">${f.team === 1 ? '敌方' : '我方'}</span>` +
+          `<span class="dc-wp" title="${wpTip}"><svg class="wico"><use href="#w-${w.id}"/></svg>${w.name}</span>` +
+        `</span>` +
+        `<span class="dc-meta"><span>承受 <b>${Math.round(s.taken)}</b></span>` +
+          `<span>击倒 <b>${s.kills}</b></span>` +
+          `<span>命中 <b>${accTxt}</b></span>` +
+          `<span>${guard}</span>` +
+          `<span>最高连击 <b>${s.best}</b></span></span>` +
+        `<span class="dc-dmg">${dmg}<em>${pct[i]}%</em>${mvp ? '<b class="dc-badge">伤害最高</b>' : ''}</span>` +
+        `<span class="dc-bar"><b style="width:${width.toFixed(1)}%"></b></span>` +
+        `</div>`;
+    }).join('');
+  }
+
+  // 进入下一局：只重置单局数据，累计局分保留；状态先行切换以挡住重复触发
+  function startNextRound() {
+    if (gameState !== 'over') return;
+    gameState = 'playing';
+    wave++;
+    resetRound();
+    document.getElementById('overScreen').classList.add('hidden');
+    initAudio();
+  }
+
+  function dealHit(attacker, target, dmg, knock, heavy, hx, hy, burst = false) {
+    // 局末结算阶段冻结伤害，防止结算后继续改变血量或触发二次判定
+    if (gameState !== 'playing') return;
+    // burst：同一技能齐射的多发投射物，彼此不再被上一发的无敌帧吃掉
+    if (target.dead || (target.invuln > 0 && !burst)) return;
+    // 格挡：只有正面来的攻击有效，背后攻击照常命中；光剑切换/单手挥击的弹反罩不分正反面
+    const front = Math.sign(attacker.x - target.x) === target.facing;
+    const omniGuard = target.saberGuardT > 0;
+    const guarding = target.blocking || omniGuard;
+    if (guarding && (front || omniGuard)) {
+      if (target.parryT > 0) {
+        // 弹反成功：免伤，攻击者硬直并被震退，自身获得反击增伤
+        target.parryT = 0; target.blockCd = .55; target.parryBoostT = 2.2; target.blockFlash = .5;
+        attacker.hitstun = Math.max(attacker.hitstun, heavy ? .7 : .5);
+        attacker.attack = null; attacker.buffer = 0; attacker.skillState = null;
+        attacker.vx = -attacker.facing * 320; attacker.vy = -90; attacker.grounded = false;
+        hitstop = .14; shake = Math.max(shake, 14);
+        rings.push({ x: hx, y: hy, t: 0, dur: .45, heavy: true });
+        sparks(hx, hy, target.facing, 20, '#fef08a');
+        floaters.push({ x: target.x, y: target.y - 132, t: 0, dur: 1, text: '弹反!', color: '#a16207', big: true });
+        if (target.isPlayer) score += 120;
+        target.stats.parries++;
+        SFX.parry();
+        return;
+      }
+      // 普通格挡：伤害与击退大幅削减，不进硬直、不打断动作
+      const reduced = Math.max(1, Math.round(dmg * .22));
+      target.hp = Math.max(0, target.hp - reduced);
+      // 战报：挡下的这一下仍算命中，削掉的伤害计入攻击者总伤害
+      attacker.stats.hits++; attacker.stats.dmg += reduced;
+      attacker.stats.by[attacker.weapon.id] = (attacker.stats.by[attacker.weapon.id] || 0) + reduced;
+      target.stats.taken += reduced; target.stats.blocks++;
+      target.blockFlash = .22;
+      target.vx += attacker.facing * knock * .12;
+      hitstop = .04; shake = Math.max(shake, 4);
+      sparks(hx, hy, target.facing, 7, '#94a3b8');
+      rings.push({ x: hx, y: hy, t: 0, dur: .2, heavy: false });
+      floaters.push({ x: hx, y: hy - 12, t: 0, dur: .7, text: '格挡 ' + reduced, color: '#475569' });
+      SFX.block();
+      // AI 挡下这一下之后立刻反打，而不是继续站桩挨打
+      if (!target.isPlayer) target.aiCounterT = .55;
+      if (target.hp <= 0) { onDefeat(attacker, target); }
+      return;
+    }
+    // 弹反击增伤：下一次命中附带额外伤害
+    if (attacker.parryBoostT > 0) { dmg *= 1.4; attacker.parryBoostT = 0; }
+    // 连续受击递减：避免高频攻击（尤其枪械）把敌人永久锁在硬直里。
+    // 玩家这边窗口放宽到 1.5s：四个人轮番上时间隔往往超过 0.85s，
+    // 旧窗口会让每一拳都按「第一下」结算，硬直永远拉满
+    const streak = target.hitStreakT > 0 ? Math.min(4, target.hitStreak + 1) : 1;
+    target.hitStreak = streak;
+    target.hitStreakT = target.isPlayer ? 1.5 : .95;
+    const resist = Math.max(target.isPlayer ? .26 : .35, 1 - (streak - 1) * .2);
+    dmg *= Math.max(.62, 1 - (streak - 1) * .1);
+    const hpBefore = target.hp;
+    target.hp = Math.max(0, target.hp - dmg);
+    // 战报按「实际扣掉的血」记账（溢出伤害不算，血量定格后也不会继续滚数字）
+    const applied = hpBefore - target.hp;
+    attacker.stats.dmg += applied; attacker.stats.hits++;
+    attacker.stats.by[attacker.weapon.id] = (attacker.stats.by[attacker.weapon.id] || 0) + applied;
+    target.stats.taken += applied;
+    // 连击：打中即累加，2 秒没打中或自己挨打就清零（与玩家 combo 同一套节奏）
+    attacker.stats.combo++; attacker.stats.comboT = 2.0;
+    attacker.stats.best = Math.max(attacker.stats.best, attacker.stats.combo);
+    target.stats.combo = 0; target.stats.comboT = 0;
+    target.flash = 1;
+    // 记录受击相对朝向：+1 正面来拳（后仰），-1 背后偷袭（前扑）
+    target.hitDir = Math.sign(attacker.x - target.x) * target.facing || 1;
+    if (!burst) target.invuln = .1 + (streak - 1) * .035;
+    // 技能霸体：技能进行中吃伤害但不会一碰就散，韧性被削光才算破招
+    const armor = target.skillState;
+    if (armor) armor.poise -= dmg;
+    if (armor && armor.poise > 0) {
+      // 顶着打：硬直与击退大幅削弱、不被浮空，技能照常推进
+      target.hitstun = Math.max(target.hitstun, (heavy ? .15 : .08) * resist);
+      target.vx += attacker.facing * knock * .26 * resist;
+      // 一段连续受击只提示一次，避免高频攻击刷满屏幕
+      if (target.armorFlash <= .05) {
+        floaters.push({ x: target.x, y: target.y - 150, t: 0, dur: .45, text: '霸体', color: '#64748b' });
+        SFX.block();
+      }
+      target.armorFlash = 1;
+    } else {
+      // 破招：技能被打断，返还一半冷却，避免一次失误就是整条 CD 的空窗
+      if (armor) {
+        const w = target.weapon;
+        target.skillCd[w.id] = (target.skillCd[w.id] || 0) * .5;
+        floaters.push({ x: target.x, y: target.y - 158, t: 0, dur: .9, text: '破招!', color: '#b91c1c', big: true });
+        rings.push({ x: target.x, y: target.y - 58, t: 0, dur: .4, heavy: true });
+        SFX.boom();
+      }
+      target.attack = null; target.buffer = 0; target.slideT = 0; target.skillState = null;
+      // 玩家脱困：挨了一下之后的 0.4s 内不再叠加硬直（伤害与击退照常），
+      // 被四人围住时最多定住一下，随后一定能还手或撤开；连续三层以上再砍一刀时长
+      const graced = target.isPlayer && target.stunGraceT > 0;
+      if (!graced) {
+        if (target.isPlayer) target.stunGraceT = .4;
+        // 玩家硬直整体更短（0.8 倍），连到第三下再砍一刀，留出还手的空档
+        const soften = target.isPlayer ? (streak >= 3 ? .3 : .8) : 1;
+        target.hitstun = Math.max(target.hitstun, (heavy ? .44 : .26) * resist * soften);
+      }
+      // 击退：正常角色按抗性递减，玩家反过来递增——越连越被打远，
+      // 敌人得重新贴上来，玩家才有撤步/反击的余地
+      const push = target.isPlayer ? resist * (1 + (streak - 1) * .3) : resist;
+      target.vx = attacker.facing * knock * push;
+      target.vy = (heavy ? -290 : -125) * resist * (target.isPlayer ? .82 : 1);
+      target.grounded = false;
+    }
+    // 顿帧是打击感的主要来源，但八人混战时每秒十几次命中会把它反复重置，
+    // 物理几乎停摆（看起来就是「卡」）。多人时只保留玩家相关的顿帧并缩短时长，
+    // 再加一道冷却，避免连续命中把冻结时间叠成整段停摆
+    const multiHit = fighters.length > 4;
+    if ((!multiHit || attacker.isPlayer || target.isPlayer) && hitstopCd <= 0) {
+      hitstop = Math.max(hitstop, (heavy ? .095 : .058) * (multiHit ? .65 : 1));
+      hitstopCd = .14;
+    }
+    shake = Math.max(shake, heavy ? 15 : 9);
+    SFX.hit(heavy, attacker.weapon.id);
+    sparks(hx, hy, attacker.facing, heavy ? 18 : 11, heavy ? '#f43f5e' : '#fb923c');
+    rings.push({ x: hx, y: hy, t: 0, dur: heavy ? .34 : .24, heavy });
+    floaters.push({ x: hx, y: hy - 12, t: 0, dur: .85, text: '-' + Math.round(dmg), color: attacker.isPlayer ? '#e0453c' : '#334155', big: heavy });
+
+    if (attacker.isPlayer) {
+      combo++; comboTimer = 2.0; bestCombo = Math.max(bestCombo, combo);
+      score += Math.round(dmg * 4 * (1 + combo * .05));
+      // 每 10 连击给一次上行提示音
+      if (combo % 10 === 0) SFX.combo(combo);
+    } else {
+      // AI 打中之后进入压制窗口：趁对手还在硬直就继续贴上去补刀
+      attacker.aiPressT = Math.max(attacker.aiPressT, rand(.5, .95));
+    }
+    if (target.isPlayer) {
+      // 只有玩家挨打才清空连击；队友之间的互殴不影响玩家的连招计数
+      combo = 0; comboTimer = 0;
+      SFX.hurt();
+    }
+    if (target.hp <= 0) onDefeat(attacker, target);
+  }
+
+  // 传送箭撞到地形：发射者单方传送到落点
+  function teleportOwner(p) {
+    const f = p.owner;
+    if (!f || f.dead || p.teleported) return;
+    p.teleported = true;
+    const dir = p.facing || f.facing;
+    rings.push({ x: f.x, y: f.y - 58, t: 0, dur: .3, heavy: true });
+    sparks(f.x, f.y - 58, dir, 10, '#a855f7');
+    const nx = clamp(p.x - dir * 34, 30, WORLD_W - 30);
+    f.x = nx; f.y = GROUND; f.vx = 0; f.vy = 0; f.grounded = true;
+    f.invuln = Math.max(f.invuln, .3);
+    f.attack = null; f.buffer = 0;
+    rings.push({ x: nx, y: f.y - 58, t: 0, dur: .35, heavy: true });
+    sparks(nx, f.y - 58, dir, 14, '#a855f7');
+    shake = Math.max(shake, 5);
+    if (f.isPlayer) SFX.swap();
+  }
+
+  // 传送箭命中敌人：双方互换位置（击杀时敌人会复活，改为玩家单方传送）
+  function swapTeleport(p, target) {
+    const f = p.owner;
+    if (!f || f.dead || p.teleported || !target) return;
+    p.teleported = true;
+    const dir = p.facing || f.facing;
+    const fx = f.x, tx = target.x;
+    rings.push({ x: fx, y: f.y - 58, t: 0, dur: .32, heavy: true });
+    sparks(fx, f.y - 58, dir, 10, '#a855f7');
+    rings.push({ x: tx, y: target.y - 58, t: 0, dur: .32, heavy: true });
+    sparks(tx, target.y - 58, -dir, 10, '#a855f7');
+    if (!target.dead) {
+      target.x = clamp(fx, 30, WORLD_W - 30); target.y = GROUND; target.grounded = true;
+      const ff = f.facing; f.facing = target.facing; target.facing = ff;
+    }
+    f.x = clamp(tx, 30, WORLD_W - 30); f.y = GROUND; f.vx = 0; f.vy = 0; f.grounded = true;
+    f.invuln = Math.max(f.invuln, .3);
+    f.attack = null; f.buffer = 0;
+    rings.push({ x: f.x, y: f.y - 58, t: 0, dur: .35, heavy: true });
+    sparks(f.x, f.y - 58, f.facing, 14, '#a855f7');
+    shake = Math.max(shake, 6);
+    if (f.isPlayer) SFX.swap();
+  }
+
+  function updateProjectiles(dt) {
+    for (let i = projectiles.length - 1; i >= 0; i--) {
+      const p = projectiles[i];
+      // 等离子弹：飞行中持续拖尾，命中目标/触地/出界/射程耗尽即爆炸
+      if (p.type === 'plasma') {
+        p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
+        p.trail = (p.trail || 0) - dt;
+        if (p.trail <= 0) {
+          p.trail = .03;
+          particles.push({
+            x: p.x + rand(-4, 4), y: p.y + rand(-4, 4), vx: -p.vx * .12, vy: rand(-40, 10),
+            life: .3, max: .3, color: Math.random() < .5 ? '#ef4444' : '#fda4af', size: rand(1.6, 3.4), g: 0,
+          });
+        }
+        const pt = foes(p.owner).find(t => Math.abs(p.x - t.x) < 46 && p.y > t.y - 116 && p.y < t.y + 6);
+        const hitTarget = !!pt;
+        const out = p.x < 24 || p.x > WORLD_W - 24 || p.y > GROUND - 4;
+        if (hitTarget) {
+          // 爆点收回到目标来袭一侧，让击退方向与弹道一致，不会把敌人往反方向推
+          p.x = pt.x - Math.sign(p.vx || 1) * 40;
+          explodePlasma(p);
+          projectiles.splice(i, 1);
+        } else if (out || p.life <= 0) {
+          explodePlasma(p);
+          projectiles.splice(i, 1);
+        }
+        continue;
+      }
+      if (p.disc) { p.life -= dt; updateDisc(p, dt); }
+      else { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += p.gravity * dt; p.life -= dt; }
+      let gone = p.returned || p.life <= 0 || p.x < -40 || p.x > WORLD_W + 40 || p.y > GROUND + 20;
+      // 传送箭撞到地形/出界也会把发射者传送到落点
+      if (p.teleport && gone) teleportOwner(p);
+      if (!gone) {
+        // 逐个对手判定：飞盘/箭矢命中第一个就消失，飞盘按去程/回程各自只算一次
+        for (const t of foes(p.owner)) {
+          if (Math.abs(p.x - t.x) >= 44 || p.y <= t.y - 110 || p.y >= t.y + 8) continue;
+          let canHit = true;
+          if (p.disc) {
+            if (p.type === 'discSkill') {
+              // 高速飞盘可多次命中，但用短暂冷却避免同一次穿过时反复刷伤害
+              canHit = p.disc.hitCd <= 0;
+              if (canHit) p.disc.hitCd = .32;
+            } else if (p.disc.phase === 'out') {
+              canHit = !p.disc.hitOut; p.disc.hitOut = true;
+            } else {
+              canHit = !p.disc.hitBack; p.disc.hitBack = true;
+            }
+          }
+          if (!canHit) continue;
+          // 滑铲只能减免投射物伤害，不再完全免疫（近战高位攻击仍可被滑铲躲开）
+          const grazed = t.slideT > 0 && !p.heavy;
+          dealHit(p.owner, t, p.dmg * (p.type === 'gun' ? .85 : 1) * (grazed ? .5 : 1),
+            p.knock * (grazed ? .5 : 1), p.heavy, p.x, p.y, !!p.burst);
+          if (p.teleport) swapTeleport(p, t);
+          if (!p.disc) { gone = true; break; }
+        }
+      }
+      if (gone) projectiles.splice(i, 1);
+    }
+  }
+  function updateEffects(dt) {
+    // 八人混战时一次范围爆破就能堆出上百颗粒子，这里设上限并丢弃最旧的：
+    // 绘制量与 GC 压力都被压住，视觉上几乎看不出（最老的本来就快消失了）
+    if (particles.length > 260) particles.splice(0, particles.length - 260);
+    if (rings.length > 44) rings.splice(0, rings.length - 44);
+    if (floaters.length > 26) floaters.splice(0, floaters.length - 26);
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.x += p.vx * dt; p.y += p.vy * dt; p.vy += (p.g || 700) * dt; p.life -= dt;
+      if (p.life <= 0) particles.splice(i, 1);
+    }
+    for (let i = rings.length - 1; i >= 0; i--) { rings[i].t += dt; if (rings[i].t >= rings[i].dur) rings.splice(i, 1); }
+    for (let i = floaters.length - 1; i >= 0; i--) {
+      const f = floaters[i]; f.t += dt; f.y -= dt * 46;
+      if (f.t >= f.dur) floaters.splice(i, 1);
+    }
+    comboTimer = Math.max(0, comboTimer - dt);
+    if (comboTimer <= 0) combo = 0;
+    shake *= Math.exp(-dt * 11);
+    if (shake < .2) shake = 0;
+  }
+  function sparks(x, y, dir, n, color) {
+    for (let i = 0; i < n; i++) {
+      const a = rand(-1.1, 1.1), sp = rand(120, 430);
+      particles.push({ x, y, vx: Math.cos(a) * sp * dir + rand(-60, 60), vy: Math.sin(a) * sp - rand(40, 170), life: rand(.18, .45), max: .45, color, size: rand(1.5, 3.5), g: 620 });
+    }
+  }
+  function dust(x, y, n, color) {
+    for (let i = 0; i < n; i++) {
+      particles.push({ x: x + rand(-12, 12), y: y - rand(0, 8), vx: rand(-90, 90), vy: rand(-110, -20), life: rand(.25, .55), max: .55, color, size: rand(2, 5), g: 260 });
+    }
+  }
+
+  // ---------- 绘制：火柴人 ----------
+  function strokeLine(a, b, color, width, alpha = 1) {
+    ctx.strokeStyle = color; ctx.lineWidth = width; ctx.globalAlpha = alpha;
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+  // 残影剪影：只画骨架（头 + 躯干 + 四肢），比整只角色便宜，也不带武器与阴影
+  function drawSilhouette(x, y, pose, faceX, color, alpha, flip) {
+    const p = pose;
+    ctx.save();
+    ctx.translate(x, y);
+    if (flip) { ctx.translate(0, -40); ctx.scale(1, -1); }
+    ctx.scale(faceX, 1);
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = color; ctx.fillStyle = color;
+    ctx.lineWidth = 6; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    const hip = { x: 0, y: -50 + p.crouch };
+    const lean = rad(p.lean);
+    const neck = { x: hip.x + Math.sin(lean) * 40, y: hip.y - Math.cos(lean) * 40 };
+    const sh = { x: neck.x + Math.sin(lean) * 4, y: neck.y + 4 };
+    const head = { x: neck.x + Math.sin(lean) * 7, y: neck.y - Math.cos(lean) * 17 };
+    ctx.beginPath(); ctx.arc(head.x, head.y, 11, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(hip.x, hip.y); ctx.lineTo(neck.x, neck.y); ctx.stroke();
+    const fa = rad(p.fa + p.lean * .35), fb = rad(p.fb), ba = rad(p.ba + p.lean * .35), bb = rad(p.bb);
+    const eF = limb(sh, fa, 22), hF = limb(eF, fa + fb, 20);
+    const eB = limb({ x: sh.x - 3, y: sh.y }, ba, 22), hB = limb(eB, ba + bb, 20);
+    ctx.beginPath(); ctx.moveTo(sh.x + 3, sh.y); ctx.lineTo(eF.x, eF.y); ctx.lineTo(hF.x, hF.y); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(sh.x - 3, sh.y); ctx.lineTo(eB.x, eB.y); ctx.lineTo(hB.x, hB.y); ctx.stroke();
+    const fl = rad(p.fl), fk = rad(p.fk), bl = rad(p.bl), bk = rad(p.bk);
+    const kF = limb({ x: hip.x + 4, y: hip.y }, fl, 25), ftF = limb(kF, fl + fk, 25);
+    const kB = limb({ x: hip.x - 4, y: hip.y }, bl, 25), ftB = limb(kB, bl + bk, 25);
+    ctx.beginPath(); ctx.moveTo(hip.x + 4, hip.y); ctx.lineTo(kF.x, kF.y); ctx.lineTo(ftF.x, ftF.y); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(hip.x - 4, hip.y); ctx.lineTo(kB.x, kB.y); ctx.lineTo(ftB.x, ftB.y); ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawFighter(f) {
+    const p = f.pose, flashing = f.flash > .05;
+    const ink = flashing ? '#ffffff' : f.color;
+    const lw = 7;
+    // 残影画在本体下方，越旧越淡
+    if (f.ghosts.length) {
+      for (const g of f.ghosts) {
+        drawSilhouette(g.x, g.y, g.pose, g.faceX, f.color, .22 * (g.life / g.max), g.slide);
+      }
+    }
+    ctx.save();
+    ctx.translate(f.x, f.y);
+    // 落地压缩 / 起跳拉伸：以脚底为锚点；入场时从 0.55 倍放大到原尺寸
+    const sq = clamp(f.squash, -.4, .5);
+    const grow = 1 - clamp((f.spawnFlash || 0) / .5, 0, 1) * .45;
+    ctx.scale((f.faceX || f.facing) * (1 + sq * .3) * grow, (1 - sq * .38) * grow);
+    // 滑铲时整个人翻过来：头贴地朝后、双脚朝前离地
+    if (f.state === 'slide') { ctx.translate(0, -40); ctx.scale(1, -1); }
+    // 整体模糊的代价是「角色身上每一条肢体描边都要单独模糊一次」，八人混战每秒几十次命中
+    // 足以吃掉一帧预算。四人以内保留原效果，人多时受伤只靠整体变白，格挡另画一道正面弧光
+    const softGlow = fighters.length <= 4;
+    if (flashing && softGlow) { ctx.shadowColor = f.color; ctx.shadowBlur = 16 * f.flash; }
+    if (f.blockFlash > 0 && softGlow) { ctx.shadowColor = f.parryT > 0 ? '#fef08a' : '#e2e8f0'; ctx.shadowBlur = 20 * f.blockFlash; }
+
+    const hip = { x: 0, y: -50 + p.crouch };
+    const lean = rad(p.lean);
+    const neck = { x: hip.x + Math.sin(lean) * 40, y: hip.y - Math.cos(lean) * 40 };
+    const head = { x: neck.x + Math.sin(lean) * 7, y: neck.y - Math.cos(lean) * 17 };
+    const sh = { x: neck.x + Math.sin(lean) * 4, y: neck.y + 4 };
+    const sF = { x: sh.x + 3, y: sh.y }, sB = { x: sh.x - 3, y: sh.y };
+    const hF = { x: hip.x + 4, y: hip.y }, hB = { x: hip.x - 4, y: hip.y };
+
+    const fa = rad(p.fa + p.lean * .35), fb = rad(p.fb);
+    const ba = rad(p.ba + p.lean * .35), bb = rad(p.bb);
+    const eF = limb(sF, fa, 22), handF = limb(eF, fa + fb, 20);
+    const eB = limb(sB, ba, 22), handB = limb(eB, ba + bb, 20);
+    const fl = rad(p.fl), fk = rad(p.fk), bl = rad(p.bl), bk = rad(p.bk);
+    const kF = limb(hF, fl, 25), footF = limb(kF, fl + fk, 25);
+    const kB = limb(hB, bl, 25), footB = limb(kB, bl + bk, 25);
+
+    // 后腿 / 后臂
+    strokeLine(hB, kB, flashing ? ink : f.color, lw, .75);
+    strokeLine(kB, footB, flashing ? ink : f.color, lw, .75);
+    strokeLine(sB, eB, flashing ? ink : f.color, lw - 1, .72);
+    strokeLine(eB, handB, flashing ? ink : f.color, lw - 1, .72);
+    // 躯干 / 头
+    strokeLine(hip, neck, ink, lw + 1);
+    ctx.fillStyle = ink;
+    ctx.beginPath(); ctx.arc(head.x, head.y, 12, 0, Math.PI * 2); ctx.fill();
+    // 面部朝向标记：脸/视线方向，滑铲时明确朝向身体后方
+    let faceYaw = 0;
+    if (f.state === 'slide') faceYaw = Math.PI;
+    else if (f.state === 'dead') faceYaw = Math.PI / 2;
+    else faceYaw = rad(clamp(p.head, -30, 30));
+    const fx = Math.cos(faceYaw), fy = Math.sin(faceYaw);
+    ctx.fillStyle = flashing ? '#16233a' : '#f8fafc';
+    ctx.beginPath();
+    ctx.moveTo(head.x + fx * 12.5, head.y + fy * 7);
+    ctx.lineTo(head.x + Math.cos(faceYaw + 2.3) * 9, head.y + Math.sin(faceYaw + 2.3) * 6);
+    ctx.lineTo(head.x + Math.cos(faceYaw - 2.3) * 9, head.y + Math.sin(faceYaw - 2.3) * 6);
+    ctx.closePath(); ctx.fill();
+    ctx.beginPath();
+    ctx.arc(head.x + fx * 4 - fy * 3, head.y + fy * 3 + fx * 2, 1.7, 0, Math.PI * 2);
+    ctx.fill();
+    // 前腿
+    strokeLine(hF, kF, ink, lw);
+    strokeLine(kF, footF, ink, lw);
+
+    // 挥砍残影：远程武器只留两格手臂虚影；近战改成一片扇形刀光。
+    // 近战出手窗口只有 0.1 秒左右（长剑整招 0.34 秒），实时画几乎看不见，
+    // 所以出招那几帧把扇面存到 f.slashFan，再让它淡出 0.22 秒
+    if (f.attack && f.state === 'attack' && !perfLow) {
+      const at = f.attack.t / f.attack.dur;
+      if (at > .22 && at < .78) {
+        const w = f.attack.weapon;
+        if (w.type === 'melee') {
+          f.slashFan = {
+            a1: fa + fb,
+            span: rad(f.attack.type === 'heavy' ? 48 : 34),
+            rIn: 32, rOut: Math.min(w.range, 100) + 10,
+            heavy: f.attack.type === 'heavy',
+            t: .22, max: .22,
+          };
+        } else {
+          for (let i = 0; i < 2; i++) {
+            const ga = fa + fb - rad(.24 + i * .14);
+            const ge = limb(sF, ga, 22), gh = limb(ge, ga + fb * .5, 20);
+            ctx.globalAlpha = .2 - i * .08;
+            strokeLine(sF, ge, ink, lw - 1);
+            strokeLine(ge, gh, ink, lw - 2);
+          }
+          ctx.globalAlpha = 1;
+        }
+      }
+    }
+    // 扇形刀光：越到后段越淡、扇面略微张开，像被甩出去的残光
+    if (f.slashFan) {
+      const fan = f.slashFan;
+      const k = clamp(fan.t / fan.max, 0, 1);
+      const a1 = fan.a1;
+      const span = fan.span * (1.22 - .22 * k);
+      const a0 = a1 - span;
+      const mMid = (fan.rIn + fan.rOut) * .5;
+      const q = ctx.createLinearGradient(
+        sF.x + Math.cos(a0) * mMid, sF.y + Math.sin(a0) * mMid,
+        sF.x + Math.cos(a1) * mMid, sF.y + Math.sin(a1) * mMid);
+      q.addColorStop(0, 'rgba(206,228,252,0)');
+      q.addColorStop(.45, `rgba(210,232,252,${.07 + .1 * k})`);
+      q.addColorStop(.86, `rgba(230,244,255,${.12 + .24 * k})`);
+      q.addColorStop(1, `rgba(250,253,255,${.18 + .3 * k})`);
+      ctx.beginPath();
+      ctx.arc(sF.x, sF.y, fan.rOut, a0, a1);
+      ctx.arc(sF.x, sF.y, fan.rIn, a1, a0, true);
+      ctx.closePath();
+      ctx.fillStyle = q; ctx.fill();
+      // 锋线：刀尖扫过的那条边，最亮
+      ctx.strokeStyle = `rgba(252,254,255,${.22 + .5 * k})`;
+      ctx.lineWidth = fan.heavy ? 3.2 : 2.2;
+      ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.arc(sF.x, sF.y, fan.rOut - 3.5, a1 - span * .3, a1); ctx.stroke();
+    }
+
+    // 前臂
+    strokeLine(sF, eF, ink, lw - 1);
+    strokeLine(eF, handF, ink, lw - 1);
+
+    // 武器（沿前臂方向延伸）；双光剑双手形态左右手各一把
+    drawWeapon(f, handF, fa + fb);
+    if (f.weapon.id === 'saber' && saberFormOf(f) === 'dual') drawWeapon(f, handB, ba + bb, true);
+
+    ctx.restore();
+
+    // 麻痹：身周跳动的电弧（每帧随机抖动，形成闪烁感）
+    if (f.stunT > 0) drawStunArcs(f);
+
+    // 人多时省掉了整体模糊，格挡改成身前一道短促的弧光，反馈更明确也更便宜
+    if (f.blockFlash > 0 && !softGlow) {
+      ctx.save();
+      ctx.globalAlpha = .55 * f.blockFlash;
+      ctx.strokeStyle = f.parryT > 0 ? '#fde047' : '#e2e8f0';
+      ctx.lineWidth = 3.4;
+      const dir = f.facing >= 0 ? 1 : -1, cy = f.y - 58;
+      ctx.beginPath();
+      ctx.arc(f.x + dir * 10, cy, 34, dir > 0 ? -1.15 : Math.PI - 1.15, dir > 0 ? 1.15 : Math.PI + 1.15);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 技能霸体：平时不画，只有挨打却顶住的那一下才亮一圈护罩（韧性见底转红）
+    if (f.skillState && f.armorFlash > .02) {
+      const s = f.skillState;
+      const k = clamp(s.poise / (SKILL_POISE[s.id] || 22), 0, 1);
+      ctx.save();
+      ctx.lineWidth = 2.6;
+      ctx.strokeStyle = k > .45 ? 'rgba(250,204,21,.9)' : 'rgba(239,68,68,.85)';
+      ctx.globalAlpha = .4 + .55 * f.armorFlash;
+      ctx.beginPath();
+      ctx.ellipse(f.x, f.y - 62, 44, 70, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 地面阴影：跟随角色脚下的落脚面（平台或地面）
+    const sy = floorAt(f.x, f.y);
+    ctx.save();
+    ctx.fillStyle = 'rgba(30,41,59,.13)';
+    ctx.beginPath();
+    ctx.ellipse(f.x, sy + 7, 30 - Math.min(12, (sy - f.y) * .04), 6, 0, 0, Math.PI * 2);
+    ctx.fill(); ctx.restore();
+  }
+
+  // 敌方头顶血条：满血时不画（避免多人同屏满屏血条），掉血后出现
+  function drawOverheadHp(f) {
+    if (f.dead || f.hp >= f.maxHp) return;
+    const w = 48, h = 5, x = f.x - w / 2, y = f.y - 116;
+    ctx.save();
+    roundRect(x, y, w, h, 2.5, 'rgba(255,255,255,.78)', 'rgba(148,163,184,.55)');
+    const pct = clamp(f.hp / f.maxHp, 0, 1);
+    if (pct > 0) roundRect(x + .5, y + .5, (w - 1) * pct, h - 1, 2, f.color);
+    ctx.restore();
+  }
+
+  // 角色之间的软碰撞：多敌人时避免几个人叠在同一个点上
+  function separateFighters() {
+    const list = fighters;
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      if (a.dead) continue;
+      for (let j = i + 1; j < list.length; j++) {
+        const b = list[j];
+        if (b.dead) continue;
+        // 被击飞/滑铲中不互相推，避免破坏击退表现
+        if (Math.abs(a.vx) > 260 || Math.abs(b.vx) > 260) continue;
+        const dx = b.x - a.x;
+        if (Math.abs(dx) > 30 || Math.abs(a.y - b.y) > 54) continue;
+        const s = dx === 0 ? (i % 2 ? 1 : -1) : Math.sign(dx);
+        const push = (30 - Math.abs(dx)) * .25;
+        a.x = clamp(a.x - s * push, 54, WORLD_W - 54);
+        b.x = clamp(b.x + s * push, 54, WORLD_W - 54);
+      }
+    }
+  }
+
+  // 局末比分标签：跟随角色头顶，仅在 roundEnd 阶段绘制
+  function drawRoundScoreTag(f, wins) {
+    const text = `${f.isPlayer ? '玩家' : '敌人'} ${wins}`;
+    const x = f.x, y = Math.max(f.y - 152, 48);
+    ctx.save();
+    ctx.font = '900 13px system-ui, sans-serif';
+    const w = ctx.measureText(text).width + 26;
+    ctx.shadowColor = 'rgba(16,32,56,.22)'; ctx.shadowBlur = 10; ctx.shadowOffsetY = 3;
+    roundRect(x - w / 2, y - 24, w, 26, 13, f.isPlayer ? '#16a34a' : '#dc2626');
+    ctx.shadowColor = 'transparent'; ctx.shadowBlur = 0; ctx.shadowOffsetY = 0;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#fff';
+    ctx.fillText(text, x, y - 10);
+    ctx.restore();
+  }
+
+  // 麻痹电弧：围绕身体随机折线，逐帧抖动形成闪烁
+  function drawStunArcs(f) {
+    ctx.save();
+    ctx.strokeStyle = '#a5f3fc';
+    ctx.shadowColor = '#22d3ee'; ctx.shadowBlur = 12;
+    ctx.lineWidth = 2; ctx.lineCap = 'round';
+    for (let i = 0; i < 3; i++) {
+      const ox = f.x + rand(-26, 26), oy = f.y - rand(18, 96);
+      ctx.beginPath(); ctx.moveTo(ox, oy);
+      for (let k = 1; k <= 4; k++) ctx.lineTo(ox + rand(-15, 15), oy + k * rand(5, 11));
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // 武器上的渐变全部按局部坐标书写，与帧无关：建一次就复用。
+  // 多人同屏时每帧重建十几个渐变对象（含颜色解析）是一笔纯浪费。
+  const localGrads = new Map();
+  function localGrad(key, build) {
+    let g = localGrads.get(key);
+    if (!g) { g = build(); localGrads.set(key, g); }
+    return g;
+  }
+
+  function drawWeapon(f, hand, forearmAng, back = false) {
+    const w = f.weapon;
+    ctx.save();
+    // 角色受击闪白 / 格挡光晕会把 shadowBlur 挂在上下文上，一直留到武器绘制。
+    // 光刃是半透明叠层，被这层残留阴影一糊就会发灰、发绿甚至看不出刃形，必须清掉
+    ctx.shadowBlur = 0;
+    ctx.shadowColor = 'rgba(0,0,0,0)';
+    ctx.translate(hand.x, hand.y);
+    // 光剑：待机时用固定的待战角度，出招时切换到“顺着手臂”的角度
+    let rot = Math.PI / 2 - forearmAng;
+    if (w.id === 'saber') {
+      const rest = back ? -1.15 : -.8;
+      const aim = clamp(f.saberAim, 0, 1);
+      rot = lerp(rot, rest, aim);
+    } else if (w.id === 'plasma') {
+      // 待机把炮口抬平，出招才随手臂角度
+      rot = lerp(rot, 0, clamp(f.plasmaAim, 0, 1));
+    }
+    ctx.rotate(rot);
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    if (w.id === 'fist') {
+      // 徒手：缠带拳套。主球按上亮下暗分两半，右侧压出四道指节棱，腕口两道缠带
+      ctx.fillStyle = f.color;
+      ctx.beginPath(); ctx.arc(5, 0, 7.2, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,.18)';
+      ctx.beginPath(); ctx.arc(5, -1.6, 6.0, Math.PI * 1.02, Math.PI * 1.98); ctx.fill();
+      ctx.fillStyle = 'rgba(0,0,0,.24)';
+      ctx.beginPath(); ctx.arc(5, 1.7, 5.8, .02, Math.PI * .98); ctx.fill();
+      // 指节：四颗凸起的小鼓包，亮顶暗底
+      for (let i = 0; i < 4; i++) {
+        const a = -.92 + i * .6;
+        const kx = 5 + Math.cos(a) * 6.3, ky = Math.sin(a) * 6.3;
+        ctx.fillStyle = 'rgba(0,0,0,.22)';
+        ctx.beginPath(); ctx.arc(kx + .3, ky + .5, 2.0, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = f.color;
+        ctx.beginPath(); ctx.arc(kx, ky, 1.9, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = 'rgba(255,255,255,.2)';
+        ctx.beginPath(); ctx.arc(kx - .4, ky - .6, 1.0, 0, Math.PI * 2); ctx.fill();
+      }
+      // 腕口缠带：裁在拳面里，不做成贴片
+      ctx.save();
+      ctx.beginPath(); ctx.arc(5, 0, 7.2, 0, Math.PI * 2); ctx.clip();
+      for (let i = 0; i < 2; i++) {
+        const x = -3.4 + i * 2.6;
+        ctx.fillStyle = 'rgba(0,0,0,.34)';
+        ctx.beginPath(); ctx.rect(x, -8, 2.0, 16); ctx.fill();
+        ctx.fillStyle = 'rgba(255,255,255,.16)';
+        ctx.beginPath(); ctx.rect(x + .5, -8, .7, 16); ctx.fill();
+      }
+      ctx.restore();
+    } else if (w.id === 'sword') {
+      // 长剑：刀身沿中线分成受光面 / 背光面，加刀脊高光、刃口白线、立体护手与缠柄
+      const bladeOutline = () => {
+        ctx.beginPath();
+        ctx.moveTo(6, -4.8); ctx.lineTo(53, -4.5); ctx.lineTo(72, 0);
+        ctx.lineTo(53, 4.5); ctx.lineTo(6, 4.8); ctx.closePath();
+      };
+      // 受光面
+      ctx.fillStyle = localGrad('swTop', () => {
+        const q = ctx.createLinearGradient(0, -4.8, 0, 0);
+        q.addColorStop(0, '#f6f9fe'); q.addColorStop(.48, '#e2e9f3'); q.addColorStop(1, '#adbacd');
+        return q;
+      });
+      ctx.beginPath();
+      ctx.moveTo(6, -4.8); ctx.lineTo(53, -4.5); ctx.lineTo(72, 0); ctx.lineTo(6, 0);
+      ctx.closePath(); ctx.fill();
+      // 背光面
+      ctx.fillStyle = localGrad('swBot', () => {
+        const q = ctx.createLinearGradient(0, 0, 0, 4.8);
+        q.addColorStop(0, '#8496ad'); q.addColorStop(.55, '#4b5a70'); q.addColorStop(1, '#2b3546');
+        return q;
+      });
+      ctx.beginPath();
+      ctx.moveTo(6, 0); ctx.lineTo(72, 0); ctx.lineTo(53, 4.5); ctx.lineTo(6, 4.8);
+      ctx.closePath(); ctx.fill();
+      // 轮廓 + 刀脊 + 刃口
+      bladeOutline(); ctx.strokeStyle = 'rgba(15,23,42,.8)'; ctx.lineWidth = .9; ctx.stroke();
+      ctx.strokeStyle = 'rgba(255,255,255,.72)'; ctx.lineWidth = 1.1;
+      ctx.beginPath(); ctx.moveTo(9, -1.5); ctx.lineTo(65, .1); ctx.stroke();
+      ctx.strokeStyle = 'rgba(240,246,255,.5)'; ctx.lineWidth = .9;
+      ctx.beginPath(); ctx.moveTo(8, 4.1); ctx.lineTo(56, 3.9); ctx.stroke();
+      // 刀柄（吞口 + 护手 + 缠柄 + 柄头）
+      ctx.fillStyle = localGrad('swHabaki', () => {
+        const q = ctx.createLinearGradient(0, -5.4, 0, 5.4);
+        q.addColorStop(0, '#6b7787'); q.addColorStop(.5, '#3b4657'); q.addColorStop(1, '#1b2431');
+        return q;
+      });
+      ctx.beginPath(); ctx.roundRect(2.2, -5.2, 4.4, 10.4, 1.2); ctx.fill();
+      ctx.strokeStyle = 'rgba(10,14,22,.85)'; ctx.lineWidth = .9; ctx.stroke();
+      ctx.fillStyle = localGrad('swTsuba', () => {
+        const q = ctx.createLinearGradient(0, -11, 0, 11);
+        q.addColorStop(0, '#8b97a6'); q.addColorStop(.45, '#475569'); q.addColorStop(1, '#1e2733');
+        return q;
+      });
+      ctx.beginPath(); ctx.roundRect(-1.6, -11, 5.2, 22, 2.4); ctx.fill();
+      ctx.strokeStyle = 'rgba(10,14,22,.85)'; ctx.lineWidth = .9; ctx.stroke();
+      ctx.strokeStyle = 'rgba(226,232,240,.5)'; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(-1.2, -9.4); ctx.lineTo(-1.2, 9.4); ctx.stroke();
+      // 缠柄
+      ctx.fillStyle = localGrad('swGrip', () => {
+        const q = ctx.createLinearGradient(0, -3.6, 0, 3.6);
+        q.addColorStop(0, '#3a4553'); q.addColorStop(.5, '#232c39'); q.addColorStop(1, '#111823');
+        return q;
+      });
+      ctx.beginPath(); ctx.roundRect(-12.4, -3.8, 11.2, 7.6, 2.4); ctx.fill();
+      ctx.strokeStyle = 'rgba(0,0,0,.55)'; ctx.lineWidth = .9;
+      for (let i = 0; i < 4; i++) {
+        const x = -11.2 + i * 2.6;
+        ctx.beginPath(); ctx.moveTo(x, -3.4); ctx.lineTo(x + 1.6, 3.4); ctx.stroke();
+      }
+      ctx.fillStyle = '#2b3542';
+      ctx.beginPath(); ctx.roundRect(-14.4, -4.4, 3.0, 8.8, 1.4); ctx.fill();
+      ctx.strokeStyle = 'rgba(10,14,22,.8)'; ctx.lineWidth = .8; ctx.stroke();
+    } else if (w.id === 'spear') {
+      // 长枪：杆身圆柱受光 + 缠绳节，枪头做 socket + 双面刃 + 脊线，喉部一撮红缨
+      const shaft = () => {
+        ctx.beginPath(); ctx.moveTo(-46, 0); ctx.lineTo(101, 0); ctx.stroke();
+      };
+      ctx.strokeStyle = localGrad('spShaft', () => {
+        const q = ctx.createLinearGradient(0, -3.4, 0, 3.4);
+        q.addColorStop(0, '#c1904f'); q.addColorStop(.34, '#8b5e34'); q.addColorStop(1, '#3f2411');
+        return q;
+      });
+      ctx.lineWidth = 6.4; ctx.lineCap = 'round'; shaft();
+      ctx.strokeStyle = 'rgba(24,13,4,.5)'; ctx.lineWidth = .8;
+      ctx.beginPath(); ctx.moveTo(-44, 3.3); ctx.lineTo(101, 3.3); ctx.stroke();
+      ctx.strokeStyle = 'rgba(255,224,178,.28)'; ctx.lineWidth = 1.1;
+      ctx.beginPath(); ctx.moveTo(-44, -2.2); ctx.lineTo(100, -2.2); ctx.stroke();
+      // 缠绳节
+      for (const x of [-34, -18, 6, 26, 52, 74]) {
+        ctx.strokeStyle = 'rgba(28,16,6,.8)'; ctx.lineWidth = 2.4;
+        ctx.beginPath(); ctx.moveTo(x, -3.3); ctx.lineTo(x + 2.4, 3.3); ctx.stroke();
+        ctx.strokeStyle = 'rgba(226,190,140,.3)'; ctx.lineWidth = .9;
+        ctx.beginPath(); ctx.moveTo(x + .6, -3.1); ctx.lineTo(x + 1.6, 3.1); ctx.stroke();
+      }
+      // 红缨：从喉部向后甩出的一撮，越往后越散
+      ctx.lineCap = 'round';
+      for (let i = 0; i < 5; i++) {
+        const sp = (i - 2) * 1.1;
+        ctx.strokeStyle = i % 2 ? 'rgba(248,113,113,.5)' : 'rgba(176,26,20,.85)';
+        ctx.lineWidth = 2.2 - Math.abs(i - 2) * .3;
+        ctx.beginPath();
+        ctx.moveTo(98, .8);
+        ctx.quadraticCurveTo(93, 3.2 + sp, 88 - Math.abs(i - 2) * .6, 6.4 + sp * 1.4);
+        ctx.stroke();
+      }
+      // socket
+      ctx.fillStyle = localGrad('spSocket', () => {
+        const q = ctx.createLinearGradient(0, -4.6, 0, 4.6);
+        q.addColorStop(0, '#8a6a3a'); q.addColorStop(.45, '#4e3818'); q.addColorStop(1, '#241706');
+        return q;
+      });
+      ctx.beginPath(); ctx.moveTo(98, -4.4); ctx.lineTo(106, -3.4); ctx.lineTo(106, 3.4); ctx.lineTo(98, 4.4); ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = 'rgba(20,12,4,.8)'; ctx.lineWidth = .9; ctx.stroke();
+      // 枪头：上下面分光，中线一道脊
+      ctx.fillStyle = localGrad('spTipTop', () => {
+        const q = ctx.createLinearGradient(0, -8, 0, 0);
+        q.addColorStop(0, '#f6f9fe'); q.addColorStop(.55, '#dfe7f2'); q.addColorStop(1, '#b4c0d1');
+        return q;
+      });
+      ctx.beginPath(); ctx.moveTo(104, -3.6); ctx.lineTo(113, -8); ctx.lineTo(129, 0); ctx.lineTo(104, 0); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = localGrad('spTipBot', () => {
+        const q = ctx.createLinearGradient(0, 0, 0, 7);
+        q.addColorStop(0, '#8d9cb2'); q.addColorStop(1, '#39465a');
+        return q;
+      });
+      ctx.beginPath(); ctx.moveTo(104, 0); ctx.lineTo(129, 0); ctx.lineTo(113, 8); ctx.lineTo(104, 3.6); ctx.closePath(); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(104, -3.6); ctx.lineTo(113, -8); ctx.lineTo(129, 0); ctx.lineTo(113, 8); ctx.lineTo(104, 3.6); ctx.closePath();
+      ctx.strokeStyle = 'rgba(15,23,42,.8)'; ctx.lineWidth = .9; ctx.stroke();
+      ctx.strokeStyle = 'rgba(255,255,255,.7)'; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(106, -1.4); ctx.lineTo(124, .1); ctx.stroke();
+    } else if (w.id === 'bow') {
+      // 弓：弓臂做成木纹渐变，内侧一道高光，弓梢加金属帽，握把缠绳，弦可被拉开
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = localGrad('bwLimb', () => {
+        const q = ctx.createLinearGradient(0, -34, 0, 34);
+        q.addColorStop(0, '#c2762a'); q.addColorStop(.4, '#8a3f14'); q.addColorStop(1, '#3d1c08');
+        return q;
+      });
+      ctx.lineWidth = 6.6;
+      ctx.beginPath(); ctx.moveTo(-3, -32); ctx.quadraticCurveTo(31, 0, -3, 32); ctx.stroke();
+      ctx.strokeStyle = 'rgba(30,14,4,.55)'; ctx.lineWidth = .9;
+      ctx.beginPath(); ctx.moveTo(-6.2, -31); ctx.quadraticCurveTo(27.4, 0, -6.2, 31); ctx.stroke();
+      ctx.strokeStyle = 'rgba(255,214,170,.34)'; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(-1.2, -30.4); ctx.quadraticCurveTo(27.6, -1, -1.2, 30.4); ctx.stroke();
+      // 弓梢金属帽
+      ctx.fillStyle = '#1f2937';
+      ctx.beginPath(); ctx.roundRect(-6.4, -34.6, 6.6, 4.2, 1.6); ctx.fill();
+      ctx.beginPath(); ctx.roundRect(-6.4, 30.4, 6.6, 4.2, 1.6); ctx.fill();
+      // 握把
+      ctx.fillStyle = localGrad('bwGrip', () => {
+        const q = ctx.createLinearGradient(-4, 0, 4, 0);
+        q.addColorStop(0, '#4b5563'); q.addColorStop(.5, '#1f2937'); q.addColorStop(1, '#0d131b');
+        return q;
+      });
+      ctx.beginPath(); ctx.roundRect(-4.6, -9.4, 7.2, 18.8, 3); ctx.fill();
+      ctx.strokeStyle = 'rgba(226,232,240,.28)'; ctx.lineWidth = .9;
+      for (let i = 0; i < 4; i++) {
+        const y = -7.2 + i * 4.6;
+        ctx.beginPath(); ctx.moveTo(-4.0, y); ctx.lineTo(2.2, y + 1.2); ctx.stroke();
+      }
+      // 弦：拉弓时被拉成折线
+      const pull = f.attack ? clamp(f.attack.t / f.attack.dur, 0, 1) : 0;
+      const nockX = -3 - 12 * Math.sin(Math.min(1, pull) * Math.PI);
+      ctx.strokeStyle = 'rgba(226,232,240,.75)'; ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.moveTo(-3, -32); ctx.quadraticCurveTo(nockX * .5, 0, -3, 32); ctx.stroke();
+      if (f.attack) {
+        // 搭在弦上的箭：杆 + 箭头 + 尾羽
+        ctx.strokeStyle = '#c8a06a'; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(nockX, 0); ctx.lineTo(16, 0); ctx.stroke();
+        ctx.fillStyle = '#e2e8f0';
+        ctx.beginPath(); ctx.moveTo(15, -3.4); ctx.lineTo(25, 0); ctx.lineTo(15, 3.4); ctx.closePath(); ctx.fill();
+        ctx.strokeStyle = 'rgba(15,23,42,.6)'; ctx.lineWidth = .7; ctx.stroke();
+        ctx.fillStyle = 'rgba(148,163,184,.9)';
+        ctx.beginPath(); ctx.moveTo(nockX + 1, 0); ctx.lineTo(nockX + 7, -3.2); ctx.lineTo(nockX + 5.4, 0); ctx.closePath(); ctx.fill();
+        ctx.beginPath(); ctx.moveTo(nockX + 1, 0); ctx.lineTo(nockX + 7, 3.2); ctx.lineTo(nockX + 5.4, 0); ctx.closePath(); ctx.fill();
+      }
+    } else if (w.id === 'gun') {
+      // 枪械：机匣 + 顶部导轨 + 弹匣 + 握把 + 消焰器，按上亮下暗分成三段明暗
+      const bodyGrad = localGrad('gnBody', () => {
+        const q = ctx.createLinearGradient(0, -6.4, 0, 6.4);
+        q.addColorStop(0, '#5a6675'); q.addColorStop(.32, '#3a4453'); q.addColorStop(1, '#141b24');
+        return q;
+      });
+      // 机匣
+      ctx.fillStyle = bodyGrad;
+      ctx.beginPath(); ctx.roundRect(-8, -5.6, 34, 11.2, 2.4); ctx.fill();
+      ctx.strokeStyle = 'rgba(8,12,18,.9)'; ctx.lineWidth = .9; ctx.stroke();
+      // 顶部导轨（带齿）
+      ctx.fillStyle = '#2b3543';
+      ctx.beginPath(); ctx.rect(-5.4, -8.6, 24, 3.2); ctx.fill();
+      ctx.strokeStyle = 'rgba(8,12,18,.9)'; ctx.lineWidth = .8; ctx.stroke();
+      ctx.strokeStyle = 'rgba(148,163,184,.45)'; ctx.lineWidth = .8;
+      for (let i = 0; i < 6; i++) {
+        const x = -5 + i * 4.4;
+        ctx.beginPath(); ctx.moveTo(x, -8.9); ctx.lineTo(x, -6.1); ctx.stroke();
+      }
+      // 抛壳口 + 拉机柄
+      ctx.fillStyle = 'rgba(6,10,16,.85)';
+      ctx.beginPath(); ctx.roundRect(2.4, -3.4, 9.6, 3.6, 1.1); ctx.fill();
+      ctx.fillStyle = '#48566a';
+      ctx.beginPath(); ctx.roundRect(14.6, -4.4, 5.4, 2.6, 1); ctx.fill();
+      // 枪管 + 消焰器
+      ctx.fillStyle = localGrad('gnBarrel', () => {
+        const q = ctx.createLinearGradient(0, -3, 0, 3);
+        q.addColorStop(0, '#6b7788'); q.addColorStop(.45, '#38424f'); q.addColorStop(1, '#141a22');
+        return q;
+      });
+      ctx.beginPath(); ctx.rect(26, -3.0, 22, 6.0); ctx.fill();
+      ctx.strokeStyle = 'rgba(8,12,18,.9)'; ctx.lineWidth = .8; ctx.stroke();
+      ctx.fillStyle = '#1b2430';
+      for (let i = 0; i < 3; i++) ctx.fillRect(40 + i * 2.6, -3.0, 1.3, 6.0);
+      ctx.fillStyle = '#242e3b';
+      ctx.beginPath(); ctx.roundRect(47.4, -3.7, 4.4, 7.4, 1.2); ctx.fill();
+      // 握把 + 弹匣
+      ctx.fillStyle = localGrad('gnGrip', () => {
+        const q = ctx.createLinearGradient(0, 6, 0, 24);
+        q.addColorStop(0, '#3a4453'); q.addColorStop(1, '#0d131b');
+        return q;
+      });
+      ctx.beginPath(); ctx.moveTo(1.8, 5.2); ctx.lineTo(10.4, 5.2); ctx.lineTo(7.4, 21); ctx.lineTo(-1.6, 21); ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = 'rgba(8,12,18,.9)'; ctx.lineWidth = .8; ctx.stroke();
+      ctx.strokeStyle = 'rgba(148,163,184,.22)'; ctx.lineWidth = .9;
+      for (let i = 0; i < 3; i++) {
+        const y = 9.2 + i * 4.0;
+        ctx.beginPath(); ctx.moveTo(1.4, y); ctx.lineTo(9.4, y - 1.6); ctx.stroke();
+      }
+      // 机匣下方的弹匣井收口（不做成第二个握把）
+      ctx.fillStyle = '#232c39';
+      ctx.beginPath(); ctx.moveTo(11.6, 5.0); ctx.lineTo(20.4, 5.0); ctx.lineTo(19.6, 8.6); ctx.lineTo(12.4, 8.6); ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = 'rgba(8,12,18,.85)'; ctx.lineWidth = .8; ctx.stroke();
+      // 扳机护圈
+      ctx.strokeStyle = 'rgba(8,12,18,.9)'; ctx.lineWidth = 1.8;
+      ctx.beginPath(); ctx.arc(6.4, 6.4, 4.6, -.2, Math.PI * .9); ctx.stroke();
+      if (f.attack && f.attack.t / f.attack.dur < .48) {
+        ctx.fillStyle = '#fbbf24';
+        ctx.beginPath(); ctx.moveTo(52, -6); ctx.lineTo(68, 0); ctx.lineTo(52, 6); ctx.closePath(); ctx.fill();
+        ctx.fillStyle = '#fef3c7';
+        ctx.beginPath(); ctx.moveTo(52, -2.6); ctx.lineTo(61, 0); ctx.lineTo(52, 2.6); ctx.closePath(); ctx.fill();
+      }
+    } else if (w.id === 'plasma') {
+      // 等离子炮：黑铁机架 + 红色能量的重炮，按参考图做成有体积感的立体造型。
+      // 做法：每块金属都拆成「上表面 / 主面 / 下表面」三段明暗，再补顶棱高光、接缝暗线，
+      // 炮身下方压一片落地投影。全部是渐变 + 纯路径，不用 shadowBlur，多人时不增加模糊开销
+      const atk = f.attack && f.attack.weapon.id === 'plasma' ? f.attack : null;
+      const prog = atk ? clamp(atk.t / atk.dur, 0, 1) : 0;
+      const charge = atk && !atk.spawned ? clamp((prog - .1) / .52, 0, 1) : 0;
+      const pulse = .5 + .5 * Math.sin(f.plasmaPhase * 2.2);
+      const heat = clamp(f.plasmaHeat, 0, 1);
+      const lit = .34 + heat * .5 + pulse * .16;
+      const INK = '#0a0a0d', SPEC = 'rgba(216,222,236,.42)', AO = 'rgba(0,0,0,.55)';
+      // 上亮下暗的金属渐变：y0/y1 为该零件的上下边。按局部坐标缓存，与帧、朝向都无关
+      const gr = (key, y0, y1, stops) => localGrad(key, () => {
+        const q = ctx.createLinearGradient(0, y0, 0, y1);
+        for (const st of stops) q.addColorStop(st[0], st[1]);
+        return q;
+      });
+      ctx.translate(-f.plasmaRecoil * 9, 0);
+      // 整体缩一档：这个造型的体量比旧炮大得多，原尺寸会压过角色本身
+      ctx.scale(.9, .9);
+      ctx.lineJoin = 'miter'; ctx.miterLimit = 4;
+
+      // 落地投影：先铺在炮身下方，后面的零件压上去才有离地感
+      ctx.save();
+      ctx.translate(22, 13.0); ctx.scale(1, .2);
+      ctx.fillStyle = localGrad('plasmaUnder', () => {
+        const q = ctx.createRadialGradient(0, 0, 2, 0, 0, 38);
+        q.addColorStop(0, 'rgba(0,0,0,.46)'); q.addColorStop(.58, 'rgba(0,0,0,.2)');
+        q.addColorStop(1, 'rgba(0,0,0,0)');
+        return q;
+      });
+      ctx.beginPath(); ctx.arc(0, 0, 38, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+
+      // ---- 后部镂空托框：厚框 + 大开口，角上全是斜切 ----
+      const framePath = () => {
+        ctx.beginPath();
+        ctx.moveTo(-10.4, -5.2); ctx.lineTo(-13.6, -12.4); ctx.lineTo(-27.6, -11.0);
+        ctx.lineTo(-28.8, 4.6); ctx.lineTo(-16.2, 8.2); ctx.lineTo(-10.4, 3.8);
+        ctx.closePath();
+      };
+      // 暗面：整圈往右下偏一点，形成框的厚度
+      ctx.save(); ctx.translate(1.4, 2.4);
+      ctx.strokeStyle = '#08080b'; ctx.lineWidth = 5.4; framePath(); ctx.stroke();
+      ctx.restore();
+      ctx.strokeStyle = gr('plasmaFrame', -12.4, 8.2, [[0, '#454550'], [.42, '#2a2a32'], [1, '#131318']]);
+      ctx.lineWidth = 3.6; framePath(); ctx.stroke();
+      // 顶棱高光 / 底棱暗线：光从左上来
+      ctx.strokeStyle = SPEC; ctx.lineWidth = 1.1;
+      ctx.beginPath(); ctx.moveTo(-14.1, -12.3); ctx.lineTo(-27.3, -10.9); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(-10.9, -5.6); ctx.lineTo(-14.2, -12.0); ctx.stroke();
+      ctx.strokeStyle = 'rgba(0,0,0,.6)'; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(-16.4, 7.9); ctx.lineTo(-28.4, 4.4); ctx.stroke();
+
+      // ---- 握持块：主面 + 抬起的上表面 + 压暗的下表面 ----
+      ctx.fillStyle = gr('plasmaGrip', -13.2, 13.2, [[0, '#34343e'], [.38, '#242429'], [1, '#0c0c10']]);
+      ctx.beginPath();
+      ctx.moveTo(-12.4, -5.6); ctx.lineTo(-9.2, -13.2); ctx.lineTo(0.9, -13.2);
+      ctx.lineTo(0.9, 13.2); ctx.lineTo(-9.2, 13.2); ctx.lineTo(-12.4, 5.6);
+      ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = 'rgba(0,0,0,.9)'; ctx.lineWidth = .9; ctx.stroke();
+      ctx.fillStyle = gr('plasmaGripTop', -13.2, -10.2, [[0, '#61616e'], [1, '#2c2c34']]);
+      ctx.beginPath();
+      ctx.moveTo(-9.3, -13.2); ctx.lineTo(0.9, -13.2); ctx.lineTo(0.9, -10.4);
+      ctx.lineTo(-10.0, -10.4); ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = SPEC; ctx.lineWidth = .8;
+      ctx.beginPath(); ctx.moveTo(-9.1, -12.9); ctx.lineTo(.5, -12.9); ctx.stroke();
+      ctx.strokeStyle = AO; ctx.lineWidth = .9;
+      ctx.beginPath(); ctx.moveTo(-9.9, -10.2); ctx.lineTo(.6, -10.2); ctx.stroke();
+      ctx.fillStyle = 'rgba(0,0,0,.42)'; ctx.fillRect(-11.2, 9.4, 12.0, 3.6);
+      ctx.strokeStyle = 'rgba(132,138,152,.22)'; ctx.lineWidth = .8;
+      ctx.beginPath(); ctx.moveTo(-11.4, 12.9); ctx.lineTo(.7, 12.9); ctx.stroke();
+      // 上下散热鳍：上鳍迎光、下鳍背光
+      for (const s of [-1, 1]) {
+        ctx.fillStyle = s < 0
+          ? gr('plasmaFinUp', -16.2, -12.9, [[0, '#4c4c58'], [1, '#22222a']])
+          : gr('plasmaFinDn', 12.9, 16.2, [[0, '#22222a'], [1, '#0a0a0d']]);
+        ctx.beginPath();
+        ctx.moveTo(-9.7, s * 12.9); ctx.lineTo(-8.3, s * 16.2); ctx.lineTo(-6.1, s * 12.9);
+        ctx.closePath(); ctx.fill();
+        ctx.strokeStyle = 'rgba(0,0,0,.85)'; ctx.lineWidth = .7; ctx.stroke();
+      }
+
+      // 红色折线坐在一块凹陷面板里，上缘补投影才像嵌进去的
+      ctx.fillStyle = '#08080b';
+      ctx.beginPath(); ctx.roundRect(-10.4, -9.2, 8.8, 18.4, 1.4); ctx.fill();
+      ctx.fillStyle = 'rgba(0,0,0,.55)'; ctx.fillRect(-10.4, -9.2, 8.8, 1.6);
+      ctx.strokeStyle = 'rgba(150,156,170,.16)'; ctx.lineWidth = .7;
+      ctx.beginPath(); ctx.moveTo(-10.2, 9.0); ctx.lineTo(-1.8, 9.0); ctx.stroke();
+      // 三道红色折线：中间留黑缝，越热越亮
+      ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+      for (const y of [-6.6, 0, 6.6]) {
+        ctx.strokeStyle = `rgba(176,16,16,${.26 + heat * .2})`;
+        ctx.lineWidth = 3.8;
+        ctx.beginPath(); ctx.moveTo(-8.6, y - 3.0); ctx.lineTo(-3.6, y); ctx.lineTo(-8.6, y + 3.0); ctx.stroke();
+        ctx.strokeStyle = `rgba(255,104,86,${lit})`;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.moveTo(-8.6, y - 3.0); ctx.lineTo(-3.6, y); ctx.lineTo(-8.6, y + 3.0); ctx.stroke();
+      }
+      ctx.lineJoin = 'miter'; ctx.lineCap = 'butt';
+
+      // ---- 收颈：上下各开一个浅 V 形缺口，把块体与长轨断开 ----
+      ctx.fillStyle = gr('plasmaNeck', -9.6, 9.6, [[0, '#3e3e48'], [.5, '#26262d'], [1, '#0c0c10']]);
+      ctx.beginPath();
+      ctx.moveTo(0.9, -9.6); ctx.lineTo(2.6, -9.6); ctx.lineTo(3.8, -6.0); ctx.lineTo(5.0, -9.6);
+      ctx.lineTo(7.0, -9.6); ctx.lineTo(7.0, 9.6); ctx.lineTo(5.0, 9.6); ctx.lineTo(3.8, 6.0);
+      ctx.lineTo(2.6, 9.6); ctx.lineTo(0.9, 9.6);
+      ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = 'rgba(0,0,0,.85)'; ctx.lineWidth = .8; ctx.stroke();
+      // 颈部上下各一道红色能量斜口
+      ctx.strokeStyle = `rgba(240,64,48,${.5 + heat * .45})`; ctx.lineWidth = 1.5; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(2.0, -9.0); ctx.lineTo(2.9, -5.6); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(2.0, 9.0); ctx.lineTo(2.9, 5.6); ctx.stroke();
+      ctx.lineCap = 'butt';
+
+      // ---- 一根中央枪管 + 三条一模一样的导轨把枪管包在中间 ----
+      // 侧视角里能看到上下两条导轨，第三条在枪管背后，只从管身上下露出一线轮廓；
+      // 管身按圆柱受光做明暗（上亮下暗 + 一道高光带），导轨则是上下面分明的方棱
+      // 顶面只铺在导轨外侧的两条带子上：导轨与枪管之间留成真正的通缝，
+      // 背景从缝里透出来，才读得出“三条导轨架在管外”，而不是一整块铁
+      ctx.fillStyle = gr('plasmaDeck', -14.0, 14.0, [[0, '#34343e'], [.3, '#26262e'], [.66, '#191920'], [1, '#101015']]);
+      ctx.beginPath(); ctx.rect(5.4, -14.0, 56.2, 6.5); ctx.fill();
+      ctx.beginPath(); ctx.rect(5.4, 7.5, 56.2, 6.5); ctx.fill();
+      // 顶面中段一道纵向反光，平面才不会读成一块死灰
+      ctx.fillStyle = gr('plasmaDeckGloss', -14.0, 14.0, [[0, 'rgba(255,255,255,0)'], [.46, 'rgba(232,238,250,.06)'], [1, 'rgba(0,0,0,0)']]);
+      ctx.beginPath(); ctx.rect(7.6, -13.6, 51.6, 6.0); ctx.fill();
+      ctx.beginPath(); ctx.rect(7.6, 7.8, 51.6, 5.6); ctx.fill();
+      // 缝的内沿压一道暗边，切口才不会像贴纸边缘
+      ctx.fillStyle = 'rgba(0,0,0,.85)';
+      ctx.beginPath(); ctx.rect(5.4, -7.5, 56.2, .45); ctx.fill();
+      ctx.beginPath(); ctx.rect(5.4, 7.05, 56.2, .45); ctx.fill();
+
+      // 导轨模板：厚长条 + 中段一道脊 + 前端箭头。三条共用同一形状，只换中线与厚度
+      const railPath = (cy, half, arrow, xEnd) => {
+        ctx.beginPath();
+        ctx.moveTo(5.8, cy - half);
+        ctx.lineTo(33.8, cy - half);
+        ctx.lineTo(37.0, cy - half - 2.2);
+        ctx.lineTo(40.2, cy - half);
+        ctx.lineTo(xEnd, cy - half);
+        if (arrow) {
+          ctx.lineTo(xEnd, cy - half - 2.4);
+          ctx.lineTo(67.4, cy - .3);
+          ctx.lineTo(67.4, cy + .3);
+          ctx.lineTo(xEnd, cy + half + 2.4);
+        }
+        ctx.lineTo(xEnd, cy + half);
+        ctx.lineTo(5.8, cy + half);
+        ctx.closePath();
+      };
+      const drawRail = (cy, half, arrow, xEnd, key, stops) => {
+        // 导轨压在顶面上的投影：往下一线，导轨才像架在机身上
+        ctx.save(); ctx.translate(0, 1.0);
+        ctx.fillStyle = 'rgba(0,0,0,.28)';
+        railPath(cy, half, arrow, xEnd); ctx.fill();
+        ctx.restore();
+        ctx.fillStyle = gr(key, cy - half - 3.4, cy + half + 3.4, stops);
+        railPath(cy, half, arrow, xEnd); ctx.fill();
+        ctx.strokeStyle = 'rgba(0,0,0,.95)'; ctx.lineWidth = .9;
+        railPath(cy, half, arrow, xEnd); ctx.stroke();
+        // 上棱高光 + 下棱反光：光从上来
+        ctx.strokeStyle = cy > 3 ? 'rgba(186,192,206,.26)' : 'rgba(224,230,244,.42)';
+        ctx.lineWidth = 1.15;
+        ctx.beginPath(); ctx.moveTo(8.2, cy - half + .3); ctx.lineTo(33.0, cy - half + .3); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(41.2, cy - half + .3); ctx.lineTo(xEnd - 1, cy - half + .3); ctx.stroke();
+        ctx.strokeStyle = 'rgba(140,146,162,.2)'; ctx.lineWidth = .85;
+        ctx.beginPath(); ctx.moveTo(8.2, cy + half - .3); ctx.lineTo(xEnd - 1, cy + half - .3); ctx.stroke();
+        if (arrow) {
+          ctx.strokeStyle = 'rgba(202,208,224,.2)'; ctx.lineWidth = 1;
+          ctx.beginPath(); ctx.moveTo(xEnd + 1, cy - half - 1.5); ctx.lineTo(66.6, cy - .3); ctx.stroke();
+        }
+      };
+
+      // 第三条导轨：在枪管背后，管身上下各露出一线
+      drawRail(0, 4.2, false, 57.0, 'plasmaRailBack', [[0, '#4a4d58'], [.45, '#26272e'], [1, '#0a0a0e']]);
+
+      // ---- 中央枪管：圆柱受光 ----
+      ctx.fillStyle = gr('plasmaBarrel', -3.8, 3.8, [[0, '#5e636f'], [.18, '#3b3d46'], [.45, '#272830'], [.78, '#141419'], [1, '#08080b']]);
+      ctx.beginPath(); ctx.roundRect(5.8, -3.8, 55.6, 7.6, 1.5); ctx.fill();
+      ctx.strokeStyle = 'rgba(6,6,8,.9)'; ctx.lineWidth = .8; ctx.stroke();
+      // 管身高光带 + 底部暗收
+      ctx.fillStyle = 'rgba(228,234,246,.2)';
+      ctx.beginPath(); ctx.rect(8.6, -2.8, 49.4, .95); ctx.fill();
+      ctx.fillStyle = 'rgba(0,0,0,.5)';
+      ctx.beginPath(); ctx.rect(8.6, 2.4, 50.0, 1.3); ctx.fill();
+      // 管口附近的环形接头（参考图里中段那两截更亮的箍）
+      for (const bj of [[39.8, 6.0], [46.4, 5.8]]) {
+        ctx.fillStyle = gr('plasmaJoint', -4.1, 4.1, [[0, '#565661'], [.38, '#35353e'], [1, '#131318']]);
+        ctx.beginPath(); ctx.roundRect(bj[0], -4.1, bj[1], 8.2, 1.2); ctx.fill();
+        ctx.strokeStyle = 'rgba(0,0,0,.85)'; ctx.lineWidth = .8; ctx.stroke();
+        ctx.strokeStyle = 'rgba(226,232,244,.3)'; ctx.lineWidth = .85;
+        ctx.beginPath(); ctx.moveTo(bj[0] + .9, -3.7); ctx.lineTo(bj[0] + bj[1] - .9, -3.7); ctx.stroke();
+      }
+
+      // 上下两条导轨：夹着枪管，箭头朝前
+      drawRail(-10.5, 3.0, true, 53.6, 'plasmaRailUp', [[0, '#7b8291'], [.3, '#4d505b'], [.6, '#2b2c34'], [1, '#0d0d11']]);
+      drawRail(10.5, 3.0, true, 53.6, 'plasmaRailDn', [[0, '#3e414b'], [.35, '#272830'], [1, '#0a0a0d']]);
+
+      // ---- 炮口：枪管端头一颗红色发射盘，盘面被一道卡榫压住，只露上下两片红月牙 ----
+      const disc = localGrad('plasmaDiscFace', () => {
+        const q = ctx.createRadialGradient(-1.9, -2.1, .5, 0, 0, 6.0);
+        q.addColorStop(0, '#ffd6cb'); q.addColorStop(.28, '#fb6a52');
+        q.addColorStop(.7, '#dd2323'); q.addColorStop(1, '#a11414');
+        return q;
+      });
+      ctx.save(); ctx.translate(62.4, .2);
+      ctx.fillStyle = disc;
+      ctx.beginPath(); ctx.arc(0, 0, 5.8, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = 'rgba(8,8,10,.75)'; ctx.lineWidth = .8;
+      ctx.beginPath(); ctx.arc(0, 0, 5.8, 0, Math.PI * 2); ctx.stroke();
+      ctx.restore();
+      // 卡榫：横压在发射盘上的方铁，右端再探出一截当炮口
+      ctx.fillStyle = gr('plasmaBreech', -3.2, 3.2, [[0, '#46464f'], [.4, '#26262c'], [1, '#0e0e12']]);
+      ctx.beginPath(); ctx.rect(53.6, -3.2, 14.8, 6.4); ctx.fill();
+      ctx.strokeStyle = 'rgba(6,6,8,.9)'; ctx.lineWidth = .8; ctx.stroke();
+      ctx.strokeStyle = 'rgba(222,228,240,.32)'; ctx.lineWidth = .9;
+      ctx.beginPath(); ctx.moveTo(54.6, -2.85); ctx.lineTo(67.6, -2.85); ctx.stroke();
+      // 盘面左上一点反光，发热时更亮
+      ctx.fillStyle = `rgba(255,226,214,${.3 + heat * .45})`;
+      ctx.beginPath(); ctx.ellipse(60.6, -3.4, 1.5, .8, -.5, 0, Math.PI * 2); ctx.fill();
+
+      // 炮口热晕
+      ctx.fillStyle = `rgba(255,66,44,${.10 + heat * .16})`;
+      ctx.beginPath(); ctx.arc(67.2, 0, 4.6 + heat * 5.2, 0, Math.PI * 2); ctx.fill();
+
+      // 蓄力球：在炮口聚能，逐渐膨胀并带自转电弧
+      if (charge > .02) {
+        const r = 3 + charge * 9 + pulse * 1.2;
+        const mx = 68.0;
+        ctx.fillStyle = `rgba(239,68,68,${.14 + charge * .12})`;
+        ctx.beginPath(); ctx.arc(mx, 0, r * 1.9, 0, Math.PI * 2); ctx.fill();
+        // 球体光芯：单位半径径向渐变 + 缩放，避免每次蓄力都新建渐变对象
+        const core = localGrad('plasmaCore', () => {
+          const q = ctx.createRadialGradient(-.28, -.3, .04, 0, 0, 1);
+          q.addColorStop(0, '#fff6f3'); q.addColorStop(.4, '#ff9d85');
+          q.addColorStop(.78, '#db2222'); q.addColorStop(1, '#7a1111');
+          return q;
+        });
+        ctx.save(); ctx.translate(mx, 0); ctx.scale(r, r);
+        ctx.fillStyle = core;
+        ctx.beginPath(); ctx.arc(0, 0, 1, 0, Math.PI * 2); ctx.fill();
+        ctx.restore();
+        if (charge > .45) {
+          ctx.strokeStyle = 'rgba(254,202,202,.85)'; ctx.lineWidth = 1.5;
+          for (let i = 0; i < 3; i++) {
+            const a0 = f.st * (6 + i * 3) + i * 2.1;
+            ctx.beginPath();
+            ctx.moveTo(mx + Math.cos(a0) * (r + 3), Math.sin(a0) * (r + 3));
+            ctx.lineTo(mx + Math.cos(a0 + .7) * (r + 9), Math.sin(a0 + .7) * (r + 9));
+            ctx.stroke();
+          }
+        }
+      }
+      // 开火闪光
+      if (atk && atk.spawned && prog < .8) {
+        const fl = clamp(1 - (prog - .62) / .18, 0, 1);
+        ctx.globalAlpha = fl * .35; ctx.fillStyle = '#ef4444';
+        ctx.beginPath(); ctx.arc(68.6, 0, (3 + 11 * fl) * 2.2, 0, Math.PI * 2); ctx.fill();
+        ctx.globalAlpha = fl; ctx.fillStyle = '#fecaca';
+        ctx.beginPath(); ctx.arc(68.6, 0, 3 + 11 * fl, 0, Math.PI * 2); ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+    } else if (w.id === 'saber') {
+      // 投掷期间两把剑都在空中，手里不显示
+      if (!projectiles.some(p => p.owner === f && p.type === 'saberThrow')) {
+        const single = saberFormOf(f) === 'single';
+        const glow = single ? '#22d3ee' : '#67e8f9';
+        const boost = f.saberGuardT > 0 ? 1.6 : 1;
+        // 剑柄
+        ctx.fillStyle = '#1e293b';
+        if (single) {
+          ctx.beginPath(); ctx.roundRect(-9, -4, 18, 8, 3); ctx.fill();
+          ctx.fillStyle = '#475569';
+          ctx.fillRect(-12, -5, 4, 10); ctx.fillRect(8, -5, 4, 10);
+        } else {
+          ctx.beginPath(); ctx.roundRect(-7, -3.6, 16, 7.2, 3); ctx.fill();
+          ctx.fillStyle = '#475569'; ctx.fillRect(-9.5, -4.6, 3.5, 9.2);
+        }
+        // 光刃：外发光 + 本色 + 白色刃芯。
+        // 光晕用三层递减的半透明描边堆出来：逐帧 shadowBlur 会让每把剑每帧都做一次
+        // 高斯模糊，八人双光剑同屏就是上百次，正是多人卡顿的主因
+        const blade = (x0, x1, wdt) => {
+          ctx.shadowBlur = 0; ctx.shadowColor = 'rgba(0,0,0,0)';
+          ctx.strokeStyle = glow;
+          // 三层递减：越外层越淡越宽，叠成柔和的衰减，边缘不会有硬边
+          const halo = [[.07, 26], [.14, 16], [.34, 8]];
+          for (const [a, wd] of halo) {
+            ctx.globalAlpha = a * boost; ctx.lineWidth = wdt + wd * boost;
+            ctx.beginPath(); ctx.moveTo(x0, 0); ctx.lineTo(x1, 0); ctx.stroke();
+          }
+          ctx.globalAlpha = 1; ctx.lineWidth = wdt;
+          ctx.beginPath(); ctx.moveTo(x0, 0); ctx.lineTo(x1, 0); ctx.stroke();
+          ctx.strokeStyle = '#f0fdfa'; ctx.lineWidth = Math.max(1.5, wdt * .45);
+          ctx.beginPath(); ctx.moveTo(x0, 0); ctx.lineTo(x1, 0); ctx.stroke();
+        };
+        if (single) { blade(10, 78, 5); blade(-10, -78, 5); }
+        else blade(8, 57, 5.5);
+      }
+    } else if (w.id === 'disc') {
+      // 飞盘在空中时不显示在手里，回到手中才出现
+      const inFlight = projectiles.some(p => p.owner === f && (p.type === 'disc' || p.type === 'discSkill'));
+      if (!inFlight) {
+        // 回旋盘：钢制轮盘 + 青色能量纹。盘面与中心毂都用金属灰，
+        // 只留几道青色刻线，才不会因为「亮心 + 暗圈」被读成一只眼睛
+        ctx.fillStyle = localGrad('dcRim', () => {
+          const q = ctx.createLinearGradient(0, -6.4, 0, 6.4);
+          q.addColorStop(0, '#94a3b8'); q.addColorStop(.24, '#5a6878');
+          q.addColorStop(.62, '#2c3a4a'); q.addColorStop(1, '#101a24');
+          return q;
+        });
+        ctx.beginPath(); ctx.ellipse(14, 0, 16, 5.9, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = 'rgba(6,14,22,.9)'; ctx.lineWidth = 1.1; ctx.stroke();
+        // 盘面：比轮缘再暗一档
+        ctx.fillStyle = localGrad('dcPlate', () => {
+          const q = ctx.createLinearGradient(0, -4.6, 0, 4.6);
+          q.addColorStop(0, '#3a4a5c'); q.addColorStop(.5, '#1b2734'); q.addColorStop(1, '#0a131c');
+          return q;
+        });
+        ctx.beginPath(); ctx.ellipse(14, 0, 12.5, 4.4, 0, 0, Math.PI * 2); ctx.fill();
+        // 轮缘内沿的台阶：上暗下亮
+        ctx.strokeStyle = 'rgba(4,10,16,.7)'; ctx.lineWidth = 1.1;
+        ctx.beginPath(); ctx.ellipse(14, 0, 12.5, 4.4, 0, Math.PI * 1.04, Math.PI * 1.96); ctx.stroke();
+        ctx.strokeStyle = 'rgba(203,213,225,.4)'; ctx.lineWidth = .9;
+        ctx.beginPath(); ctx.ellipse(14, 0, 12.5, 4.4, 0, Math.PI * .04, Math.PI * .96); ctx.stroke();
+        // 六根辐条：暗槽 + 一道青色刻线
+        for (let i = 0; i < 6; i++) {
+          const t = i * Math.PI / 3 + .26;
+          ctx.strokeStyle = 'rgba(4,10,16,.75)'; ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.moveTo(14 + Math.cos(t) * 3.6, Math.sin(t) * 1.6);
+          ctx.lineTo(14 + Math.cos(t) * 11.9, Math.sin(t) * 4.2);
+          ctx.stroke();
+          ctx.strokeStyle = 'rgba(56,189,248,.5)'; ctx.lineWidth = .8;
+          ctx.beginPath();
+          ctx.moveTo(14 + Math.cos(t) * 4.4, Math.sin(t) * 1.9);
+          ctx.lineTo(14 + Math.cos(t) * 11.2, Math.sin(t) * 4.0);
+          ctx.stroke();
+        }
+        // 刃口反光：只在上沿，轮盘才有厚度
+        ctx.strokeStyle = 'rgba(226,240,252,.8)'; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.ellipse(14, 0, 15.1, 5.1, 0, Math.PI * 1.14, Math.PI * 1.86); ctx.stroke();
+        // 外沿一圈青色能量线（下沿更亮，像被充能）
+        ctx.strokeStyle = 'rgba(56,189,248,.55)'; ctx.lineWidth = 1.2;
+        ctx.beginPath(); ctx.ellipse(14, 0, 15.6, 5.5, 0, Math.PI * .12, Math.PI * .88); ctx.stroke();
+        // 中心毂：金属件 + 一圈能量环，不是白色眼球
+        ctx.fillStyle = localGrad('dcHub', () => {
+          const q = ctx.createLinearGradient(0, -3.4, 0, 3.4);
+          q.addColorStop(0, '#8c9aab'); q.addColorStop(.45, '#465464'); q.addColorStop(1, '#131d28');
+          return q;
+        });
+        ctx.beginPath(); ctx.arc(14, 0, 3.4, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = 'rgba(6,14,22,.85)'; ctx.lineWidth = .8; ctx.stroke();
+        ctx.strokeStyle = 'rgba(56,189,248,.85)'; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.arc(14, 0, 2.1, 0, Math.PI * 2); ctx.stroke();
+        ctx.fillStyle = 'rgba(240,251,255,.9)';
+        ctx.beginPath(); ctx.arc(13.1, -.8, .65, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
+  // ---------- 绘制：场景 / 特效 / HUD ----------
+  // 确定性伪随机：同一索引每帧结果固定，装饰不会闪烁
+  const frac = n => { const v = Math.sin(n * 127.1) * 43758.5453; return v - Math.floor(v); };
+
+  // 地图装饰：全部画在网格与地面之下，低透明度，不抢角色与 HUD 的视觉
+  // 大地图（旷野 3200 宽）元素极多，先按视口粗筛，屏幕外的整段跳过
+  function drawDeco(m) {
+    ctx.save();
+    const dv = viewRect();
+    const vL = dv.left - 300, vR = dv.right + 300;
+    const inView = (x, w = 0) => x + w > vL && x < vR;
+    if (m.deco === 'dojo') {
+      // 障子格窗：半透明纸面 + 木格
+      const top = GROUND - 336, ph = 250, pw = 188, gap = 74;
+      const cols = Math.ceil(WORLD_W / (pw + gap)) + 1;
+      for (let i = 0; i < cols; i++) {
+        const x = 92 + i * (pw + gap);
+        if (!inView(x, pw)) continue;
+        ctx.fillStyle = 'rgba(255,255,255,.32)';
+        ctx.fillRect(x, top, pw, ph);
+        ctx.strokeStyle = 'rgba(120,95,60,.22)'; ctx.lineWidth = 3;
+        ctx.strokeRect(x, top, pw, ph);
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        for (let k = 1; k < 3; k++) { ctx.moveTo(x + pw / 3 * k, top); ctx.lineTo(x + pw / 3 * k, top + ph); }
+        for (let k = 1; k < 4; k++) { ctx.moveTo(x, top + ph / 4 * k); ctx.lineTo(x + pw, top + ph / 4 * k); }
+        ctx.stroke();
+      }
+    } else if (m.deco === 'rooftop') {
+      // 落日 + 远景楼群（带灯窗）
+      ctx.fillStyle = 'rgba(251,191,36,.30)';
+      ctx.beginPath(); ctx.arc(W * .8, GROUND - 300, 56, 0, Math.PI * 2); ctx.fill();
+      const rows = Math.ceil(WORLD_W / 84) + 2;
+      for (let i = 0; i < rows; i++) {
+        const bw = 48 + frac(i) * 52, bh = 70 + frac(i + 7) * 200, bx = i * 84 - 26;
+        if (!inView(bx, bw)) continue;
+        ctx.fillStyle = 'rgba(148,163,184,.30)';
+        ctx.fillRect(bx, GROUND - bh, bw, bh);
+        ctx.fillStyle = 'rgba(248,250,252,.55)';
+        for (let wy = GROUND - bh + 16; wy < GROUND - 20; wy += 30) {
+          for (let wx = bx + 10; wx < bx + bw - 12; wx += 22) ctx.fillRect(wx, wy, 8, 12);
+        }
+      }
+    } else if (m.deco === 'snow') {
+      // 两层雪山 + 静止雪点
+      const ridge = (color, hMin, hMax, seed) => {
+        ctx.fillStyle = color;
+        ctx.beginPath(); ctx.moveTo(-60, GROUND);
+        const step = 168;
+        for (let i = 0; i * step <= WORLD_W + step; i++) {
+          const x = -60 + i * step;
+          const h = hMin + frac(i + seed) * (hMax - hMin);
+          ctx.lineTo(x + step * .5, GROUND - h);
+          ctx.lineTo(x + step, GROUND - h * .42);
+        }
+        ctx.lineTo(WORLD_W + 60, GROUND); ctx.closePath(); ctx.fill();
+      };
+      ridge('rgba(148,163,184,.20)', 96, 214, 3);
+      ridge('rgba(100,116,139,.16)', 54, 138, 11);
+      ctx.fillStyle = 'rgba(255,255,255,.92)';
+      for (let i = 0; i < 44; i++) {
+        const sx = frac(i) * WORLD_W;
+        if (!inView(sx)) continue;
+        ctx.beginPath();
+        ctx.arc(sx, 40 + frac(i + 31) * (GROUND - 100), 1.2 + frac(i + 5) * 1.9, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (m.deco === 'forge') {
+      // 厂区烟囱 + 烟团
+      const stacks = Math.ceil(WORLD_W / 238) + 1;
+      for (let i = 0; i < stacks; i++) {
+        const bw = 58 + frac(i) * 38, bh = 130 + frac(i + 3) * 210, bx = 74 + i * 238;
+        if (!inView(bx, bw)) continue;
+        ctx.fillStyle = 'rgba(120,80,60,.30)';
+        ctx.fillRect(bx, GROUND - bh, bw, bh);
+        ctx.fillRect(bx - 7, GROUND - bh - 18, bw + 14, 18);
+        ctx.fillStyle = 'rgba(80,52,38,.20)';
+        for (let wy = GROUND - bh + 26; wy < GROUND - 40; wy += 46) ctx.fillRect(bx + 14, wy, bw - 28, 8);
+      }
+      ctx.fillStyle = 'rgba(148,163,184,.20)';
+      const puffs = Math.ceil(WORLD_W / 132) + 1;
+      for (let i = 0; i < puffs; i++) {
+        const px = 120 + i * 132 + frac(i) * 40;
+        if (!inView(px, 40)) continue;
+        ctx.beginPath();
+        ctx.arc(px, GROUND - 300 - frac(i + 9) * 110, 20 + frac(i + 2) * 16, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (m.deco === 'bamboo') {
+      const stalks = Math.ceil(WORLD_W / 136) + 2;
+      for (let i = 0; i < stalks; i++) {
+        const x = 26 + i * 136 + frac(i) * 46, w = 11 + frac(i + 4) * 8, topY = 30 + frac(i + 8) * 96;
+        if (!inView(x, 70)) continue;
+        ctx.fillStyle = `rgba(70,110,60,${.10 + frac(i + 12) * .09})`;
+        ctx.fillRect(x, topY, w, GROUND - topY);
+        ctx.fillStyle = 'rgba(30,60,30,.10)';
+        for (let y = topY + 44; y < GROUND; y += 58) ctx.fillRect(x - 2, y, w + 4, 3);
+        // 竹叶：细长叶片，从竹节向斜上方散开
+        ctx.fillStyle = 'rgba(60,100,55,.15)';
+        for (let k = 0; k < 3; k++) {
+          const ly = topY + 40 + k * 64;
+          for (let j = 0; j < 2; j++) {
+            const dx = 46 - j * 12, dy = -20 - j * 13;
+            ctx.beginPath();
+            ctx.moveTo(x + w, ly + j * 7);
+            ctx.quadraticCurveTo(x + w + dx * .6, ly + dy * .6 - 7, x + w + dx, ly + dy);
+            ctx.quadraticCurveTo(x + w + dx * .6, ly + dy * .6 + 5, x + w, ly + j * 7);
+            ctx.fill();
+          }
+        }
+      }
+    } else if (m.deco === 'field') {
+      // 开阔旷野：两层缓丘 + 淡云 + 草丛野花 + 远处孤树
+      const hill = (color, hMin, hMax, seed, step) => {
+        ctx.fillStyle = color;
+        ctx.beginPath(); ctx.moveTo(-80, GROUND);
+        for (let i = 0; i * step <= WORLD_W + step; i++) {
+          const x = -80 + i * step;
+          const h = hMin + frac(i + seed) * (hMax - hMin);
+          ctx.quadraticCurveTo(x + step * .5, GROUND - h * 1.1, x + step, GROUND - h * .16);
+        }
+        ctx.lineTo(WORLD_W + 80, GROUND); ctx.closePath(); ctx.fill();
+      };
+      hill('rgba(126,163,102,.24)', 110, 250, 5, 420);
+      hill('rgba(88,126,68,.20)', 52, 156, 13, 300);
+      // 淡云
+      for (let i = 0; i < 9; i++) {
+        const cx = frac(i + 2) * WORLD_W, cy = 88 + frac(i + 7) * 148;
+        if (!inView(cx - 60, 160)) continue;
+        ctx.fillStyle = 'rgba(255,255,255,.5)';
+        for (let k = 0; k < 3; k++) {
+          ctx.beginPath();
+          ctx.ellipse(cx + k * 46, cy + frac(i + k) * 9, 54 - k * 9, 15, 0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      // 远处孤树
+      for (let i = 0; i < 8; i++) {
+        const tx = 260 + i * 420 + frac(i) * 120;
+        if (tx > WORLD_W - 120) break;
+        if (!inView(tx - 40, 80)) continue;
+        const th = 66 + frac(i + 6) * 46;
+        ctx.fillStyle = 'rgba(70,96,54,.26)';
+        ctx.fillRect(tx - 3, GROUND - th * .58, 6, th * .58);
+        ctx.beginPath(); ctx.arc(tx, GROUND - th * .64, th * .30, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(tx - th * .2, GROUND - th * .5, th * .22, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(tx + th * .22, GROUND - th * .52, th * .2, 0, Math.PI * 2); ctx.fill();
+      }
+      // 草丛与零星野花
+      const tufts = Math.ceil(WORLD_W / 44) + 2;
+      for (let i = 0; i < tufts; i++) {
+        const x = i * 44 + frac(i) * 24, h = 7 + frac(i + 4) * 13;
+        if (!inView(x - 10, 20)) continue;
+        ctx.strokeStyle = 'rgba(74,110,52,.22)'; ctx.lineWidth = 1.6;
+        for (let k = -1; k <= 1; k++) {
+          ctx.beginPath(); ctx.moveTo(x, GROUND);
+          ctx.quadraticCurveTo(x + k * 5, GROUND - h * .6, x + k * 8, GROUND - h);
+          ctx.stroke();
+        }
+        if (frac(i + 9) > .84) {
+          ctx.fillStyle = frac(i + 3) > .5 ? 'rgba(250,204,21,.6)' : 'rgba(244,114,182,.5)';
+          ctx.beginPath(); ctx.arc(x + 2, GROUND - h - 3, 2.2, 0, Math.PI * 2); ctx.fill();
+        }
+      }
+    } else if (m.deco === 'neon') {
+      // 地平线光晕 + 透视网格 + 霓虹灯条
+      const hy = GROUND - 244;
+      const gg = ctx.createLinearGradient(0, hy, 0, GROUND);
+      gg.addColorStop(0, 'rgba(124,58,237,.18)'); gg.addColorStop(1, 'rgba(124,58,237,0)');
+      ctx.fillStyle = gg; ctx.fillRect(0, hy, WORLD_W, GROUND - hy);
+      ctx.strokeStyle = 'rgba(124,58,237,.16)'; ctx.lineWidth = 1.4;
+      for (let i = -9; i <= 9; i++) {
+        ctx.beginPath(); ctx.moveTo(WORLD_W / 2 + i * 24, hy); ctx.lineTo(WORLD_W / 2 + i * 330, GROUND); ctx.stroke();
+      }
+      for (let k = 1; k <= 5; k++) {
+        const t = k / 6, y = hy + (GROUND - hy) * t * t;
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(WORLD_W, y); ctx.stroke();
+      }
+      const bars = Math.ceil(WORLD_W / 58) + 2;
+      for (let i = 0; i < bars; i++) {
+        const bh = 10 + frac(i + 8) * 46, bx = frac(i) * WORLD_W;
+        if (!inView(bx, 3)) continue;
+        ctx.fillStyle = i % 2 ? 'rgba(236,72,153,.28)' : 'rgba(34,211,238,.28)';
+        ctx.fillRect(bx, hy - bh, 2.5, bh);
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawBackground() {
+    const m = activeMap, v = viewRect();
+    // 天空铺满视口（屏幕空间），超出世界的部分也由同一渐变兜住
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, m.sky[0]); g.addColorStop(.72, m.sky[1]); g.addColorStop(1, m.sky[2]);
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    // 以下为世界空间：装饰、网格、地面随镜头滚动
+    ctx.save();
+    applyCamera();
+    drawDeco(m);
+    ctx.strokeStyle = m.grid; ctx.lineWidth = 1;
+    const gx0 = Math.max(0, Math.floor(v.left / 80) * 80), gx1 = Math.min(WORLD_W, v.right);
+    for (let x = gx0; x <= gx1; x += 80) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, GROUND); ctx.stroke(); }
+    for (let y = 80; y < GROUND; y += 80) { ctx.beginPath(); ctx.moveTo(v.left, y); ctx.lineTo(v.right, y); ctx.stroke(); }
+    // 地面一直铺到视口底部（缩远时会看到世界底部之外，同样用地表色填充）
+    ctx.fillStyle = m.ground; ctx.fillRect(v.left - 8, GROUND, v.width + 16, Math.max(0, v.bottom - GROUND) + 24);
+    ctx.fillStyle = m.top; ctx.fillRect(v.left - 8, GROUND, v.width + 16, 3);
+    ctx.fillStyle = m.detail;
+    const dx0 = Math.max(0, Math.floor(v.left / 160) * 160);
+    for (let x = dx0; x < Math.min(WORLD_W, v.right); x += 160) ctx.fillRect(x, GROUND + 18, 70, 2);
+    drawTerrain(v);
+    ctx.restore();
+  }
+
+  // ---------- 绘制：地形（机关 + 平台） ----------
+  // 机关画在地面之上、角色之下：既是可见预警，也不遮住打击特效
+  function drawTerrain(v) {
+    const bottom = v.bottom + 40;
+    // 1) 缺口：地面开洞，露出下方深色
+    if (zoneType === 'pit') {
+      for (const z of zones) {
+        const g = ctx.createLinearGradient(0, GROUND, 0, GROUND + 90);
+        g.addColorStop(0, 'rgba(15,23,42,.15)');
+        g.addColorStop(.45, 'rgba(15,23,42,.72)');
+        g.addColorStop(1, 'rgba(15,23,42,.96)');
+        ctx.fillStyle = g;
+        ctx.fillRect(z.x, GROUND, z.w, bottom - GROUND);
+        // 两侧断裂的楼板边缘
+        ctx.fillStyle = activeMap.top;
+        ctx.fillRect(z.x - 4, GROUND, 4, 12);
+        ctx.fillRect(z.x + z.w, GROUND, 4, 12);
+        ctx.fillStyle = 'rgba(148,163,184,.35)';
+        ctx.fillRect(z.x - 4, GROUND + 12, 4, 5);
+        ctx.fillRect(z.x + z.w, GROUND + 12, 4, 5);
+      }
+    }
+    // 2) 岩浆缝：贴地暗红缝 + 亮芯 + 上方热浪光晕
+    if (zoneType === 'lava') {
+      for (const z of zones) {
+        const pulse = .5 + .5 * Math.sin(zoneT * 2.6 + z.x * .012);
+        const glow = ctx.createLinearGradient(0, GROUND - 56, 0, GROUND);
+        glow.addColorStop(0, 'rgba(249,115,22,0)');
+        glow.addColorStop(1, `rgba(249,115,22,${.18 + .1 * pulse})`);
+        ctx.fillStyle = glow; ctx.fillRect(z.x - 12, GROUND - 56, z.w + 24, 56);
+        ctx.fillStyle = `rgba(154,52,18,${.75 + .15 * pulse})`;
+        ctx.fillRect(z.x, GROUND - 3, z.w, 9);
+        ctx.fillStyle = `rgba(251,146,60,${.8 + .2 * pulse})`;
+        ctx.fillRect(z.x + 3, GROUND - 2, z.w - 6, 3);
+        // 火星气泡：沿着缝缓慢跳动
+        for (let i = 0; i < 5; i++) {
+          const bx = z.x + 10 + frac(i + z.x) * (z.w - 20);
+          const by = GROUND - 4 - Math.abs(Math.sin(zoneT * 1.8 + i * 1.7)) * 9;
+          ctx.fillStyle = `rgba(253,186,116,${.35 + .4 * Math.abs(Math.sin(zoneT * 2 + i))})`;
+          ctx.beginPath(); ctx.arc(bx, by, 1.6 + frac(i + 3) * 1.6, 0, Math.PI * 2); ctx.fill();
+        }
+      }
+    }
+    // 3) 冰面：跨过地面线的薄冰，带斜向反光
+    if (zoneType === 'ice') {
+      for (const z of zones) {
+        ctx.fillStyle = 'rgba(186,230,253,.55)';
+        ctx.fillRect(z.x, GROUND - 2, z.w, 15);
+        ctx.fillStyle = 'rgba(255,255,255,.85)';
+        ctx.fillRect(z.x, GROUND - 2, z.w, 2);
+        ctx.strokeStyle = 'rgba(255,255,255,.9)'; ctx.lineWidth = 1.6;
+        for (let i = 0; i < 5; i++) {
+          const bx = z.x + 12 + i * (z.w - 24) / 4;
+          ctx.beginPath(); ctx.moveTo(bx, GROUND - 1); ctx.lineTo(bx + 18, GROUND + 11); ctx.stroke();
+        }
+        ctx.strokeStyle = 'rgba(56,189,248,.45)'; ctx.lineWidth = 1;
+        ctx.strokeRect(z.x + .5, GROUND - 1.5, z.w - 1, 14);
+      }
+    }
+    // 4) 电地板：蓄能时边框渐亮，通电时整片发蓝并跳电弧
+    if (zoneType === 'shock') {
+      const live = shockLive(), ch = shockCharge();
+      for (const z of zones) {
+        ctx.fillStyle = live ? 'rgba(56,189,248,.55)' : 'rgba(148,163,184,.5)';
+        ctx.fillRect(z.x, GROUND - 2, z.w, 13);
+        ctx.fillStyle = live ? 'rgba(240,249,255,.95)' : `rgba(56,189,248,${.18 + .55 * ch})`;
+        ctx.fillRect(z.x + 4, GROUND - 1, z.w - 8, 3);
+        ctx.strokeStyle = live ? '#0ea5e9' : `rgba(56,189,248,${.3 + .55 * ch})`;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(z.x + .5, GROUND - 1.5, z.w - 1, 12);
+        if (live) {
+          // 电弧跳到地面线之上，避免被底部武器栏挡住
+          ctx.strokeStyle = 'rgba(224,242,254,.95)'; ctx.lineWidth = 1.6;
+          for (let i = 0; i < 4; i++) {
+            const bx = z.x + 12 + i * (z.w - 24) / 3;
+            ctx.beginPath(); ctx.moveTo(bx, GROUND - 1);
+            ctx.lineTo(bx + 5, GROUND - 9); ctx.lineTo(bx - 3, GROUND - 5); ctx.lineTo(bx + 4, GROUND - 13);
+            ctx.stroke();
+          }
+        } else if (ch > .5) {
+          ctx.fillStyle = `rgba(56,189,248,${.35 + .35 * Math.abs(Math.sin(zoneT * 12))})`;
+          for (let i = 0; i < 4; i++) ctx.fillRect(z.x + 8 + i * (z.w - 16) / 3, GROUND - 10, 2, 8);
+        }
+      }
+    }
+    // 5) 弹跳木板
+    if (zoneType === 'spring') {
+      for (const z of zones) {
+        ctx.fillStyle = '#8a6a3d';
+        ctx.fillRect(z.x, GROUND - 9, z.w, 10);
+        ctx.fillStyle = '#c99a55';
+        ctx.fillRect(z.x, GROUND - 12, z.w, 5);
+        ctx.strokeStyle = 'rgba(80,55,25,.55)'; ctx.lineWidth = 2;
+        for (let i = 1; i < 3; i++) {
+          const bx = z.x + i * z.w / 3;
+          ctx.beginPath(); ctx.moveTo(bx, GROUND - 12); ctx.lineTo(bx, GROUND + 1); ctx.stroke();
+        }
+        // 指示箭头
+        ctx.fillStyle = 'rgba(255,255,255,.85)';
+        for (let i = 0; i < 2; i++) {
+          const ax = z.x + z.w * (i ? .62 : .38), ay = GROUND - 26 - i * 8;
+          ctx.beginPath(); ctx.moveTo(ax, ay - 7); ctx.lineTo(ax + 7, ay + 2); ctx.lineTo(ax - 7, ay + 2);
+          ctx.closePath(); ctx.fill();
+        }
+      }
+    }
+    // 6) 强风：空中的细风线
+    if (zoneType === 'wind') {
+      ctx.strokeStyle = 'rgba(110,140,95,.22)'; ctx.lineWidth = 2;
+      for (let i = 0; i < 10; i++) {
+        const y = GROUND - 90 - frac(i + 2) * 300;
+        let x = frac(i) * WORLD_W + windT * 190 * windDir;
+        x = ((x % WORLD_W) + WORLD_W) % WORLD_W;
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.quadraticCurveTo(x + 34 * windDir, y - 6, x + 74 * windDir, y - 1);
+        ctx.stroke();
+      }
+    }
+    // 7) 平台：支柱 + 台面（角色在其前方绘制，看起来就是「站在台子上」）
+    if (plats.length) {
+      const [face, edge] = activeMap.slab;
+      for (const p of plats) {
+        if (p.x + p.w < v.left - 40 || p.x > v.right + 40) continue;
+        const legTop = p.y + 16, legH = Math.max(0, GROUND - legTop);
+        // 支柱：两侧立柱 + 底部垫脚，颜色比台面深，避免看起来是悬空的板
+        ctx.fillStyle = edge;
+        ctx.globalAlpha = .45;
+        ctx.fillRect(p.x + 14, legTop, 10, legH);
+        ctx.fillRect(p.x + p.w - 24, legTop, 10, legH);
+        ctx.globalAlpha = .8;
+        ctx.fillRect(p.x + 10, legTop + legH - 6, 18, 6);
+        ctx.fillRect(p.x + p.w - 28, legTop + legH - 6, 18, 6);
+        ctx.globalAlpha = 1;
+        // 台面投影
+        ctx.fillStyle = 'rgba(30,41,59,.10)';
+        ctx.fillRect(p.x + 4, p.y + 18, p.w - 8, 6);
+        // 台面
+        ctx.fillStyle = face; ctx.fillRect(p.x, p.y, p.w, 15);
+        ctx.fillStyle = edge; ctx.fillRect(p.x, p.y + 15, p.w, 5);
+        ctx.fillStyle = 'rgba(255,255,255,.6)'; ctx.fillRect(p.x, p.y, p.w, 3);
+        ctx.strokeStyle = edge; ctx.lineWidth = 1.6;
+        ctx.strokeRect(p.x + .8, p.y + .8, p.w - 1.6, 19);
+        // 两端竖向包边，标出可踩范围
+        ctx.fillStyle = edge;
+        ctx.fillRect(p.x, p.y, 3, 20);
+        ctx.fillRect(p.x + p.w - 3, p.y, 3, 20);
+      }
+    }
+  }
+  function drawEffects() {
+    for (const p of particles) {
+      const a = clamp(p.life / p.max, 0, 1);
+      ctx.globalAlpha = a; ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    for (const r of rings) {
+      const t = r.t / r.dur, a = 1 - t;
+      ctx.strokeStyle = r.heavy ? `rgba(225,29,72,${a})` : `rgba(251,146,60,${a})`;
+      ctx.lineWidth = (r.heavy ? 7 : 5) * a + 1;
+      ctx.beginPath(); ctx.arc(r.x, r.y, 8 + t * (r.radius || (r.heavy ? 62 : 42)), 0, Math.PI * 2); ctx.stroke();
+      for (let i = 0; i < 6; i++) {
+        const ang = i / 6 * Math.PI * 2 + .3;
+        const r0 = 10 + t * 30, r1 = r0 + (10 + 18 * a);
+        ctx.beginPath();
+        ctx.moveTo(r.x + Math.cos(ang) * r0, r.y + Math.sin(ang) * r0);
+        ctx.lineTo(r.x + Math.cos(ang) * r1, r.y + Math.sin(ang) * r1);
+        ctx.stroke();
+      }
+    }
+  }
+  function drawProjectiles() {
+    for (const p of projectiles) {
+      ctx.save();
+      if (p.type === 'bow') {
+        ctx.translate(p.x, p.y); ctx.rotate(Math.atan2(p.vy, p.vx));
+        ctx.strokeStyle = '#78350f'; ctx.lineWidth = 2.5;
+        ctx.beginPath(); ctx.moveTo(-14, 0); ctx.lineTo(12, 0); ctx.stroke();
+        ctx.fillStyle = '#e2e8f0';
+        ctx.beginPath(); ctx.moveTo(12, -4); ctx.lineTo(20, 0); ctx.lineTo(12, 4); ctx.closePath(); ctx.fill();
+        ctx.strokeStyle = '#94a3b8'; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(-14, -4); ctx.lineTo(-10, 0); ctx.lineTo(-14, 4); ctx.stroke();
+      } else if (p.type === 'teleArrow') {
+        ctx.translate(p.x, p.y); ctx.rotate(Math.atan2(p.vy, p.vx));
+        ctx.strokeStyle = 'rgba(192,132,252,.28)'; ctx.lineWidth = 9;
+        ctx.beginPath(); ctx.moveTo(-20, 0); ctx.lineTo(14, 0); ctx.stroke();
+        ctx.strokeStyle = '#7e22ce'; ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.moveTo(-20, 0); ctx.lineTo(14, 0); ctx.stroke();
+        ctx.strokeStyle = '#e9d5ff'; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(-20, -7); ctx.lineTo(-13, 0); ctx.lineTo(-20, 7); ctx.stroke();
+        ctx.fillStyle = '#faf5ff';
+        ctx.beginPath(); ctx.moveTo(14, -6); ctx.lineTo(27, 0); ctx.lineTo(14, 6); ctx.closePath(); ctx.fill();
+      } else if (p.type === 'wave') {
+        // 剑气尖端在局部 -x，需按 -vx 翻转才能让尖端朝飞行方向
+        ctx.translate(p.x, p.y); ctx.scale(-Math.sign(p.vx), 1);
+        const g = localGrad('wave', () => {
+          const q = ctx.createLinearGradient(0, 0, -74, 0);
+          q.addColorStop(0, 'rgba(226,232,240,0)');
+          q.addColorStop(.55, 'rgba(248,250,252,.96)');
+          q.addColorStop(1, 'rgba(148,163,184,.2)');
+          return q;
+        });
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.moveTo(-26, 0); ctx.quadraticCurveTo(14, -36, 74, -13);
+        ctx.quadraticCurveTo(28, 0, 74, 13); ctx.quadraticCurveTo(14, 36, -26, 0);
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(71,85,105,.55)'; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(-20, 0); ctx.quadraticCurveTo(18, -30, 70, -12); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(-20, 0); ctx.quadraticCurveTo(18, 30, 70, 12); ctx.stroke();
+      } else if (p.type === 'saberThrow') {
+        // 双刃光剑整体旋转飞行
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.spin);
+        ctx.fillStyle = '#1e293b';
+        ctx.beginPath(); ctx.roundRect(-10, -4, 20, 8, 3); ctx.fill();
+        ctx.strokeStyle = 'rgba(103,232,249,.22)'; ctx.lineWidth = 16;
+        ctx.beginPath(); ctx.moveTo(10, 0); ctx.lineTo(66, 0); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(-10, 0); ctx.lineTo(-66, 0); ctx.stroke();
+        ctx.strokeStyle = '#67e8f9'; ctx.lineWidth = 5;
+        ctx.beginPath(); ctx.moveTo(10, 0); ctx.lineTo(66, 0); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(-10, 0); ctx.lineTo(-66, 0); ctx.stroke();
+        ctx.strokeStyle = '#f0fdfa'; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(11, 0); ctx.lineTo(62, 0); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(-11, 0); ctx.lineTo(-62, 0); ctx.stroke();
+      } else if (p.type === 'plasma') {
+        // 等离子弹：脉动的红色能量球 + 外层光晕与环流
+        ctx.translate(p.x, p.y);
+        const pulse = .5 + .5 * Math.sin((1 - p.life) * 26);
+        const R = (p.skill ? 13 : 12) + pulse * 1.6;
+        ctx.fillStyle = `rgba(239,68,68,${.16 + pulse * .1})`;
+        ctx.beginPath(); ctx.arc(0, 0, R * 2.1, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = 'rgba(127,29,29,.92)';
+        ctx.beginPath(); ctx.arc(0, 0, R, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#ef4444';
+        ctx.beginPath(); ctx.arc(0, 0, R * .72, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#fecaca';
+        ctx.beginPath(); ctx.arc(-R * .08, -R * .1, R * .34, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = `rgba(248,113,113,${.25 + pulse * .35})`;
+        ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(0, 0, R + 4 + pulse * 2, 0, Math.PI * 2); ctx.stroke();
+        // 环流向后的能量丝
+        ctx.strokeStyle = `rgba(254,202,202,${.35 + pulse * .3})`;
+        ctx.lineWidth = 1.6;
+        const d = Math.sign(p.vx) || 1;
+        for (let i = 0; i < 3; i++) {
+          const off = (i - 1) * 4;
+          ctx.beginPath();
+          ctx.moveTo(-d * (R + 2), off);
+          ctx.quadraticCurveTo(-d * (R + 12), off * 1.8, -d * (R + 22), off * .4);
+          ctx.stroke();
+        }
+      } else if (p.type === 'disc' || p.type === 'discSkill') {
+        ctx.translate(p.x, p.y);
+        const r = p.type === 'discSkill' ? 19 : 15;
+        if (p.type === 'discSkill') {
+          ctx.fillStyle = p.color; ctx.globalAlpha = .22;
+          ctx.beginPath(); ctx.ellipse(0, 0, r * 1.5, r * .55, 0, 0, Math.PI * 2); ctx.fill();
+          ctx.globalAlpha = 1;
+        }
+        // 飞盘保持水平，不上下翻滚；盘面标记绕竖直轴平旋表现旋转
+        ctx.fillStyle = p.color;
+        ctx.beginPath(); ctx.ellipse(0, 0, r, r * .34, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = p.type === 'discSkill' ? '#fef3c7' : '#e0f2fe';
+        ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.ellipse(0, 0, r * .62, r * .2, 0, 0, Math.PI * 2); ctx.stroke();
+        ctx.save();
+        ctx.scale(Math.cos(p.spin) || .001, 1);
+        ctx.fillStyle = '#fff';
+        ctx.beginPath(); ctx.ellipse(r * .52, 0, 2.8, r * .22, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.restore();
+        ctx.fillStyle = '#fff';
+        ctx.beginPath(); ctx.arc(0, 0, 2, 0, Math.PI * 2); ctx.fill();
+      } else {
+        const dir = Math.sign(p.vx);
+        ctx.fillStyle = 'rgba(251,191,36,.28)';
+        ctx.fillRect(p.x - 14 * dir, p.y - 3.5, 26, 7);
+        ctx.fillStyle = '#fbbf24';
+        ctx.fillRect(p.x - 12 * dir, p.y - 1.5, 22, 3);
+        ctx.fillStyle = '#fef3c7'; ctx.fillRect(p.x + 6 * dir, p.y - 1, 8, 2);
+      }
+      ctx.restore();
+    }
+  }
+  function drawFloaters() {
+    for (const f of floaters) {
+      const a = clamp(1 - f.t / f.dur, 0, 1);
+      ctx.globalAlpha = a;
+      ctx.font = `900 ${f.big ? 34 : 22}px "Segoe UI", system-ui, sans-serif`;
+      ctx.textAlign = 'center'; ctx.lineWidth = 4; ctx.strokeStyle = '#fff';
+      ctx.strokeText(f.text, f.x, f.y);
+      ctx.fillStyle = f.color; ctx.fillText(f.text, f.x, f.y);
+      ctx.globalAlpha = 1;
+    }
+  }
+  function roundRect(x, y, w, h, r, fill, stroke) {
+    ctx.beginPath(); ctx.roundRect(x, y, w, h, r);
+    if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+    if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = 2; ctx.stroke(); }
+  }
+  function drawHpBar(x, y, w, h, f, rightAlign) {
+    roundRect(x - 3, y - 3, w + 6, h + 6, 8, 'rgba(255,255,255,.82)', '#cbd5e1');
+    const pct = clamp(f.hp / f.maxHp, 0, 1);
+    const bw = w * pct;
+    const bx = rightAlign ? x + w - bw : x;
+    const g = ctx.createLinearGradient(x, y, x + w, y);
+    if (f.isPlayer) { g.addColorStop(0, '#22c55e'); g.addColorStop(1, '#4ade80'); }
+    else { g.addColorStop(0, '#ef4444'); g.addColorStop(1, '#fb7185'); }
+    roundRect(bx, y, Math.max(2, bw), h, 5, g);
+    ctx.font = '700 13px system-ui, sans-serif'; ctx.textAlign = rightAlign ? 'right' : 'left';
+    ctx.fillStyle = '#334155';
+    ctx.fillText(f.name + '  ' + Math.ceil(f.hp) + ' / ' + f.maxHp, rightAlign ? x + w : x, y - 9);
+  }
+  // 队伍血条：每名角色一行（色条 + 名字 + 血条 + 剩余血量），倒下后置灰
+  function drawUnitRow(f, x, y, w) {
+    const labelW = 52, bh = 12;
+    const alive = !f.dead;
+    ctx.globalAlpha = alive ? 1 : .35;
+    roundRect(x, y + 1, 4, bh + 2, 2, f.color);
+    ctx.textAlign = 'left';
+    ctx.font = '800 10px system-ui, sans-serif';
+    ctx.fillStyle = '#475569';
+    ctx.fillText(f.name, x + 12, y + bh - 1);
+    const bx = x + labelW, bw = w - labelW;
+    roundRect(bx - 3, y - 3, bw + 6, bh + 6, 6, 'rgba(255,255,255,.82)', '#cbd5e1');
+    const pct = clamp(f.hp / f.maxHp, 0, 1);
+    if (pct > 0) roundRect(bx, y, Math.max(2, bw * pct), bh, 4, f.color);
+    ctx.textAlign = 'right';
+    ctx.font = '800 10px system-ui, sans-serif';
+    ctx.fillStyle = '#64748b';
+    ctx.fillText(alive ? String(Math.ceil(f.hp)) : '已倒', x + w, y + bh - 1);
+    ctx.textAlign = 'left';
+    ctx.globalAlpha = 1;
+  }
+  // 左侧我方（玩家用大血条，队友用小行），右侧敌方
+  function drawTeamHUD() {
+    let y = 44;
+    if (player) { drawHpBar(56, y, 430, 20, player, false); y += 30; }
+    else y = 34;
+    for (const a of allies) { drawUnitRow(a, 56, y, 430); y += 21; }
+    let ry = 34;
+    for (const e of enemies) { drawUnitRow(e, W - 56 - 430, ry, 430); ry += 21; }
+  }
+  function drawHUD() {
+    drawTeamHUD();
+
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#1e293b'; ctx.font = '900 13px system-ui, sans-serif';
+    ctx.fillText('SCORE', W / 2, 30);
+    ctx.font = '900 32px "Segoe UI", system-ui, sans-serif';
+    ctx.fillStyle = '#e0453c';
+    ctx.fillText(String(score).padStart(5, '0'), W / 2, 62);
+    ctx.font = '700 12px system-ui, sans-serif'; ctx.fillStyle = '#64748b';
+    ctx.fillText(`${MODES[gameMode].title} · 第 ${wave} 局 · ${activeMap.name} · ${activeMap.tag}`, W / 2, 84);
+
+    // 观战模式没有玩家：底部改显示观战提示，不画武器栏
+    if (!player) {
+      ctx.textAlign = 'center';
+      ctx.font = '800 14px system-ui, sans-serif';
+      ctx.fillStyle = 'rgba(15,23,42,.55)';
+      ctx.fillText('观战中 · 全部由 AI 出战（P 暂停 · Esc 返回）', W / 2, H - 34);
+    } else {
+    // 武器栏（每格底部显示该武器技能的充能进度）
+    // 普通对战只显示玩家配置并锁定的那一把，混合对战显示全部武器
+    const fixed = MODES[gameMode].fixedWeapon;
+    // 普通对战只显示本局实际装备的那一把（随机配置时显示本局抽到的手牌）
+    const shownWeapons = fixed ? [player.weapon] : WEAPONS;
+    const bw = shownWeapons.length >= 8 ? 104 : 112, gap = 8, total = shownWeapons.length * bw + (shownWeapons.length - 1) * gap;
+    const sx = (W - total) / 2, sy = H - 72;
+    shownWeapons.forEach((w, i) => {
+      const gx = sx + i * (bw + gap), active = player.weapon === w;
+      const charge = skillCharge(player, w), ready = charge >= 1;
+      const ws = weaponStats(player, w);
+      roundRect(gx, sy, bw, 54, 10, active ? '#1e293b' : 'rgba(255,255,255,.82)', active ? '#1e293b' : '#cbd5e1');
+      ctx.textAlign = 'center';
+      ctx.font = '800 13px system-ui, sans-serif';
+      ctx.fillStyle = active ? '#fff' : '#475569';
+      ctx.fillText(`${fixed ? '' : `${i + 1}  `}${w.name}`, gx + bw / 2, sy + 19);
+      ctx.font = '500 10px system-ui, sans-serif';
+      ctx.fillStyle = '#94a3b8';
+      ctx.fillText(fixed ? `${isRandomPick(playerWeaponIdx) ? '随机抽取' : '已锁定'} · ${Math.round(ws.damage)}伤` : `${ws.tag} · ${Math.round(ws.damage)}伤`, gx + bw / 2, sy + 35);
+      roundRect(gx + 10, sy + 43, bw - 20, 5, 3, 'rgba(148,163,184,.28)');
+      if (charge > 0) roundRect(gx + 10, sy + 43, (bw - 20) * charge, 5, 3, ready ? '#22c55e' : '#38bdf8');
+    });
+
+    // 当前武器技能提示
+    const cw = skillCharge(player), sk = player.weapon.skill, ready = cw >= 1;
+    // 双技能武器显示已抽中的具体技能，其余武器显示固定技能
+    let skillName = sk.name, skillDesc = sk.desc;
+    if (player.weapon.skills) {
+      const picked = player.weapon.skills.find(x => x.id === player.skillPick[player.weapon.id]) || player.weapon.skills[0];
+      skillName = picked.name; skillDesc = picked.desc;
+    }
+    ctx.textAlign = 'center';
+    ctx.font = '800 13px system-ui, sans-serif';
+    ctx.fillStyle = ready ? '#0f172a' : '#64748b';
+    const formNote = player.weapon.id === 'saber' ? ` ［${SABER_FORMS[saberFormOf(player)].name}形态］` : '';
+    ctx.fillText(`${ready ? 'L 就绪' : 'L 充能中'}  ${skillName} · ${skillDesc}${formNote}`, W / 2, sy - 26);
+    roundRect(W / 2 - 130, sy - 20, 260, 6, 3, 'rgba(255,255,255,.85)', '#cbd5e1');
+    if (cw > 0) roundRect(W / 2 - 130, sy - 20, 260 * cw, 6, 3, ready ? '#22c55e' : '#38bdf8');
+    }
+
+    // 连招计数
+    if (combo >= 2) {
+      const s = 1 + .12 * (1 - comboTimer / 2);
+      ctx.save();
+      // 连击字在屏幕空间绘制，需把角色的世界坐标换算成屏幕坐标
+      const cx = player ? player.x : cam.x;
+      ctx.translate(clamp(W / 2 + (cx - cam.x) * cam.zoom + 60, 90, W - 120), 175);
+      ctx.scale(s, s);
+      ctx.textAlign = 'left';
+      ctx.font = '900 38px "Segoe UI", system-ui, sans-serif';
+      ctx.lineWidth = 6; ctx.strokeStyle = '#fff';
+      ctx.strokeText(`${combo} COMBO`, 0, 0);
+      ctx.fillStyle = '#e0453c'; ctx.fillText(`${combo} COMBO`, 0, 0);
+      ctx.restore();
+    }
+    if (paused) {
+      ctx.fillStyle = 'rgba(248,250,252,.72)'; ctx.fillRect(0, 0, W, H);
+      ctx.textAlign = 'center'; ctx.fillStyle = '#1e293b';
+      ctx.font = '900 46px system-ui, sans-serif'; ctx.fillText('已暂停', W / 2, H / 2);
+      ctx.font = '600 14px system-ui, sans-serif'; ctx.fillStyle = '#64748b';
+      ctx.fillText('按 P 继续', W / 2, H / 2 + 30);
+    }
+  }
+
+  // ---------- 主循环 ----------
+  let last = performance.now();
+  // 帧时自适应：连续掉帧时临时关掉残影这类纯装饰，缓解后自动恢复。
+  // 八人同屏在集显上最容易掉帧，先牺牲看得最不明显的效果换流畅
+  let slowT = 0, perfLow = false;
+  function loop(now) {
+    // 夹住 dt：个别环境首帧的时间戳可能小于 performance.now()，负数 dt 会让物理反向
+    const rawDt = (now - last) / 1000;
+    let dt = Math.min(Math.max(rawDt, 0), 1 / 30);
+    last = now;
+    if (rawDt > .022) slowT = Math.min(2, slowT + dt);
+    else slowT = Math.max(0, slowT - dt * .8);
+    perfLow = slowT > .45;
+
+    // 地形计时：机关周期（电地板充放电、岩浆脉动）与风向；暂停时冻结
+    if (!paused && gameState !== 'menu') {
+      zoneT += dt; windT += dt;
+      // 环境音：每张地图一种底色，间隔随机，音量很低
+      ambT -= dt;
+      if (ambT <= 0) {
+        ambT = rand(3.4, 6.8);
+        if (gameState === 'playing') {
+          const k = MAP_AMBIENT[activeMap.deco];
+          if (k) SFX.ambient(k);
+        }
+      }
+      if (windT > 6) {
+        windT = 0; windDir = -windDir;
+        if (zoneType === 'wind' && gameState === 'playing') {
+          floaters.push({ x: cam.x, y: 226, t: 0, dur: 1.5, text: windDir > 0 ? '风 →' : '← 风', color: '#3f6212' });
+        }
+      }
+    }
+    if (consume('m')) { muted = !muted; }
+    if (consume('p') && gameState === 'playing') paused = !paused;
+    if (consume('escape') && (gameState === 'playing' || gameState === 'roundEnd' || gameState === 'start' || gameState === 'over')) showMenu();
+    const rKey = consume('r'), enterKey = consume('enter');
+    if ((rKey || enterKey) && gameState === 'over') startNextRound();
+    else if (enterKey && (gameState === 'start' || gameState === 'menu')) startGame();
+
+    // playing：正常战斗；roundEnd：冻结输入，只播放击倒表现，结束后弹出结算
+    if ((gameState === 'playing' || gameState === 'roundEnd') && !paused) {
+      if (hitstopCd > 0) hitstopCd = Math.max(0, hitstopCd - dt);
+      if (gameState === 'playing' && hitstop > 0) {
+        hitstop -= dt;
+      } else {
+        for (const f of fighters) updateFighter(f, dt);
+        separateFighters();
+        updateProjectiles(dt);
+        if (gameState === 'roundEnd') {
+          roundEndT -= dt;
+          if (roundEndT <= 0) finishRound();
+        }
+      }
+      updateEffects(dt);
+    }
+
+    // 渲染
+    updateCamera(dt);
+    ctx.clearRect(0, 0, W, H);
+    drawBackground();
+    ctx.save();
+    if (shake > .2) ctx.translate(rand(-shake, shake) * .55, rand(-shake, shake) * .35);
+    applyCamera();
+    drawProjectiles();
+    // 按脚底 y 排序：站在平台上的画在后面，地面上的画在前面，遮挡关系才自然
+    const drawList = fighters.slice().sort((a, b) => a.y - b.y);
+    for (const f of drawList) drawFighter(f);
+    for (const f of fighters) if (!f.isPlayer) drawOverheadHp(f);
+    drawEffects();
+    drawFloaters();
+    // 局末才在角色上方显示累计得分（战斗中不显示）
+    if (gameState === 'roundEnd') {
+      if (player) drawRoundScoreTag(player, playerWins);
+      else if (allies[0]) drawRoundScoreTag(allies[0], playerWins);
+      if (enemies[0]) drawRoundScoreTag(enemies[0], enemyWins);
+    }
+    ctx.restore();
+    drawHUD();
+
+    clearPressed();
+    requestAnimationFrame(loop);
+  }
+
+  function startGame() {
+    resetGame();
+    gameState = 'playing';
+    SFX.ui('start');
+    document.getElementById('menuScreen').classList.add('hidden');
+    document.getElementById('startScreen').classList.add('hidden');
+    document.getElementById('configScreen').classList.add('hidden');
+    document.getElementById('overScreen').classList.add('hidden');
+    initAudio();
+  }
+
+  // 选择模式：混合直接进准备页，普通进武器配置页
+  function chooseMode(mode) {
+    if (!MODES[mode]) return;
+    gameMode = mode;
+    renderMapPicks();
+    renderRosterConfig();
+    const m = MODES[mode];
+    document.getElementById('modeTitle').innerHTML = m.title.slice(0, 2) + '<em>' + m.title.slice(2) + '</em>';
+    document.getElementById('modeDesc').textContent = m.desc;
+    document.getElementById('menuScreen').classList.add('hidden');
+    document.getElementById('overScreen').classList.add('hidden');
+    document.getElementById('configScreen').classList.add('hidden');
+    if (MODES[mode].fixedWeapon) {
+      // 普通对战：显示配置页
+      updateConfigSelection();
+      document.getElementById('configScreen').classList.remove('hidden');
+      gameState = 'config';
+    } else {
+      document.getElementById('startScreen').classList.remove('hidden');
+      gameState = 'start';
+    }
+    resetGame();
+    initAudio();
+  }
+
+  function showMenu() {
+    gameState = 'menu';
+    paused = false;
+    document.getElementById('menuScreen').classList.remove('hidden');
+    document.getElementById('startScreen').classList.add('hidden');
+    document.getElementById('configScreen').classList.add('hidden');
+    document.getElementById('overScreen').classList.add('hidden');
+    clearPressed();
+  }
+
+  // 配置页：高亮当前选择，并让可折叠的列回到折叠状态（敌人列常驻展开）
+  function updateConfigSelection() {
+    // 两列都保持展开：敌人列最多四行，收起玩家列会让左右高度差得很突兀
+    document.querySelectorAll('#configScreen .config-col').forEach(col => col.classList.add('open'));
+    document.querySelectorAll('#configScreen .picks .pick').forEach(el => {
+      if (el.dataset.who !== 'player') return;
+      el.classList.toggle('sel', Number(el.dataset.idx) === playerWeaponIdx);
+    });
+    document.querySelectorAll('#configScreen .foe-picks .pick').forEach(el => {
+      const i = Number(el.dataset.enemy);
+      const arr = el.dataset.who === 'ally' ? allyWeaponIdx : enemyWeaponIdx;
+      el.classList.toggle('sel', Number(el.dataset.idx) === arr[i]);
+    });
+  }
+
+  // 阵容配置：每侧 4 个位置，逐位选择 玩家 / AI / 空位，并给 AI 单独配武器
+  // 配置页与准备页共用同一份状态，两处容器都按 data-roster 填内容
+  function renderRosterConfig() {
+    // 至少留一人上场，否则这一局没法开打
+    if (!allySlots.some(k => k !== 'none')) allySlots[0] = 'ai';
+    if (!enemySlots.some(k => k === 'ai')) enemySlots[0] = 'ai';
+
+    const chips = (who, i, chosen) => WEAPONS.map((w, k) =>
+      `<button class="pick mini${chosen === k ? ' sel' : ''}" data-who="${who}" data-enemy="${i}" data-idx="${k}" title="${w.name}"><svg class="wico"><use href="#w-${w.id}"/></svg></button>`
+    ).join('') +
+      `<button class="pick mini random${chosen === RANDOM_PICK ? ' sel' : ''}" data-who="${who}" data-enemy="${i}" data-idx="-1" title="随机武器（每局重抽）"><svg class="wico"><use href="#w-random"/></svg></button>`;
+
+    // 位置开关：第 1 位可选「玩家 / AI」，其余位置只有「无 / AI」
+    const slotBtns = (side, i, kind, opts) => opts.map(([k, label]) =>
+      `<button class="pick slot${kind === k ? ' sel' : ''}" data-side="${side}" data-slot="${i}" data-kind="${k}">${label}</button>`
+    ).join('');
+
+    const row = (side, i, kind, color, opts, chosen) =>
+      `<div class="foe-row${kind === 'none' ? ' empty' : ''}">` +
+        `<i class="slot-dot" style="--ec:${color}"></i>` +
+        `<div class="slot-picks">${slotBtns(side, i, kind, opts)}</div>` +
+        // 玩家用上方的大图标列表选武器，这里只给 AI 配武器
+        `<div class="foe-picks${kind === 'ai' ? '' : ' hidden'}">${chips(side, i, chosen)}</div>` +
+      `</div>`;
+
+    const allyHTML = allySlots.map((kind, i) =>
+      row('ally', i, kind, ALLY_COLORS[i], i === 0 ? [['player', '玩家'], ['ai', 'AI']] : [['none', '无'], ['ai', 'AI']], allyWeaponIdx[i])
+    ).join('');
+    const enemyHTML = enemySlots.map((kind, i) =>
+      row('enemy', i, kind, ENEMY_COLORS[i], [['none', '无'], ['ai', 'AI']], enemyWeaponIdx[i])
+    ).join('');
+    document.querySelectorAll('[data-roster="ally"]').forEach(el => { el.innerHTML = allyHTML; });
+    document.querySelectorAll('[data-roster="enemy"]').forEach(el => { el.innerHTML = enemyHTML; });
+
+    // 玩家没上场时把玩家武器列表置灰
+    const pp = document.querySelector('#playerPicks');
+    if (pp) pp.classList.toggle('dim', !hasPlayer());
+    // 阵容提示：说清楚现在是手动操作还是纯 AI
+    document.querySelectorAll('[data-join-note]').forEach(el => {
+      const on = hasPlayer();
+      el.textContent = on
+        ? '第 1 位放玩家时用键盘操作，其余位置是 AI 队友'
+        : '没有玩家上场 · 观战模式，两侧全部由 AI 出战';
+      el.classList.toggle('warn', !on);
+    });
+  }
+
+  // 展开某一列时收起另一列，避免两列同时展开
+  function openConfigCol(col) {
+    document.querySelectorAll('#configScreen .config-col').forEach(c => c.classList.remove('open'));
+    col.classList.add('open');
+  }
+
+  // ---------- 地图选择（配置页与准备页共用同一份选择状态） ----------
+  function mapNoteText() {
+    if (mapIdx < 0) return `${MAPS.length} 张地图 · 每局随机`;
+    return `${MAPS[mapIdx].name} · ${MAPS[mapIdx].tag}`;
+  }
+  function mapDescHTML() {
+    if (mapIdx < 0) return '随机地图每局开场重抽一张，机关与地形也随地图变化。';
+    const m = MAPS[mapIdx], z = m.zone;
+    const pl = (m.plat || []).length;
+    const platNote = pl ? ` · <em>${pl}</em> 块平台可踩` : '';
+    return (z && z.tip ? z.tip : '标准台面，没有机关') + platNote;
+  }
+  function renderMapPicks() {
+    const chips = MAPS.map((m, i) =>
+      `<button class="pick map-pick${i === mapIdx ? ' sel' : ''}" data-idx="${i}"><b>${i + 1}</b><i class="mapdot" style="--mc:${m.accent}"></i>${m.name}</button>`
+    ).join('') +
+      `<button class="pick map-pick random${mapIdx < 0 ? ' sel' : ''}" data-idx="-1"><b>?</b><i class="mapdot" style="--mc:#c08a2e"></i>随机地图<span class="ptag">每局抽</span></button>`;
+    document.querySelectorAll('.map-picks').forEach(el => { el.innerHTML = chips; });
+    document.querySelectorAll('.map-note').forEach(el => { el.textContent = mapNoteText(); });
+    document.querySelectorAll('.map-desc').forEach(el => { el.innerHTML = mapDescHTML(); });
+  }
+  // 地图芯片：事件委托挂在容器上，重渲染不影响
+  document.querySelectorAll('.map-picks').forEach(el => {
+    el.addEventListener('click', ev => {
+      const btn = ev.target.closest('.map-pick');
+      if (!btn) return;
+      mapIdx = Number(btn.dataset.idx);
+      renderMapPicks();
+      initAudio();
+      SFX.ui('pick');
+    });
+  });
+  // 阵容位置 + 逐人武器：配置页与准备页的容器会被整块重渲染，统一用文档级事件委托
+  document.addEventListener('click', ev => {
+    const slotBtn = ev.target.closest && ev.target.closest('.slot-picks .pick');
+    if (slotBtn) {
+      const slots = slotBtn.dataset.side === 'ally' ? allySlots : enemySlots;
+      const i = Number(slotBtn.dataset.slot), kind = slotBtn.dataset.kind;
+      if (!(i >= 0 && i <= 3) || !['player', 'ai', 'none'].includes(kind)) return;
+      // 玩家只能有一个
+      if (kind === 'player') for (let k = 0; k < 4; k++) if (slots[k] === 'player') slots[k] = 'none';
+      slots[i] = kind;
+      renderRosterConfig();
+      updateConfigSelection();
+      initAudio();
+      SFX.ui('pick');
+      return;
+    }
+    const wBtn = ev.target.closest && ev.target.closest('.foe-picks .pick');
+    if (wBtn) {
+      const i = Number(wBtn.dataset.enemy), idx = Number(wBtn.dataset.idx);
+      if (!(i >= 0 && i <= 3)) return;
+      (wBtn.dataset.who === 'ally' ? allyWeaponIdx : enemyWeaponIdx)[i] = idx;
+      updateConfigSelection();
+      initAudio();
+      SFX.ui('pick');
+    }
+  });
+
+  document.querySelectorAll('.mode').forEach(el => {
+    el.addEventListener('click', () => chooseMode(el.dataset.mode));
+  });
+  document.querySelectorAll('#configScreen .config-head').forEach(head => {
+    head.addEventListener('click', () => {
+      if (head.classList.contains('static')) return;
+      const col = head.parentElement;
+      if (col.classList.contains('open')) col.classList.remove('open');
+      else openConfigCol(col);
+    });
+  });
+  document.querySelectorAll('#configScreen .picks .pick').forEach(el => {
+    el.addEventListener('click', () => {
+      const col = el.closest('.config-col');
+      if (!col.classList.contains('open')) {
+        // 折叠状态：点击当前武器即展开列表，不改变选择
+        openConfigCol(col);
+        return;
+      }
+      const idx = Number(el.dataset.idx);
+      if (el.dataset.who === 'player') playerWeaponIdx = idx;
+      else enemyWeaponIdx = idx;
+      updateConfigSelection();
+      initAudio();
+      SFX.ui('pick');
+    });
+  });
+  document.getElementById('startBtn').addEventListener('click', startGame);
+  document.getElementById('nextRoundBtn').addEventListener('click', startNextRound);
+  document.getElementById('configStartBtn').addEventListener('click', startGame);
+  document.getElementById('backBtn').addEventListener('click', showMenu);
+  document.getElementById('configBackBtn').addEventListener('click', showMenu);
+  document.getElementById('overBackBtn').addEventListener('click', showMenu);
+
+  renderMapPicks();
+  renderRosterConfig();
+  resetGame();
+  requestAnimationFrame(loop);
+})();
