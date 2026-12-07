@@ -689,6 +689,9 @@
     <linearGradient id="w-sword-g" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0" stop-color="#cbd5e1"/><stop offset="1" stop-color="#f8fafc"/>
     </linearGradient>
+    <linearGradient id="w-axe-g" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#eaf1f9"/><stop offset=".5" stop-color="#aebecd"/><stop offset="1" stop-color="#7b8ea3"/>
+    </linearGradient>
   </defs>
   <symbol id="w-fist" viewBox="0 0 24 24">
     <circle cx="12" cy="12" r="8" fill="#64748b" stroke="#cbd5e1" stroke-width="1.2"/>
@@ -757,8 +760,13 @@
     <circle cx="19.4" cy="12" r="2.4" fill="#e12525"/>
     <circle cx="18.7" cy="11.2" r=".7" fill="#fecaca"/>
   </symbol>
-
-  <!-- 移动端虚拟按键图标（描边跟随按钮文字色） -->
+  <symbol id="w-axe" viewBox="0 0 24 24">
+    <!-- 双刃战斧：与战斗里 drawWeapon 的剪影同源——四个尖角、两条外凸长弧刃口、中央小尖 -->
+    <path d="M12 21V12.1" stroke="#8b5a2b" stroke-width="2.5" stroke-linecap="round"/>
+    <path d="M10.4 8.4h3.2v3.4h-3.2z" fill="#3f4b5c"/>
+    <path d="M5.29 .68C5.29 .68 2.62 2.37 2.18 5.86C1.87 8.32 5.07 12.17 5.07 12.17C5.07 12.17 6.12 9.44 7.2 8.96C8.87 8.34 11.03 8.13 12 8.13C12.97 8.13 15.13 8.34 16.8 8.96C17.88 9.44 18.93 12.17 18.93 12.17C18.93 12.17 22.13 8.32 21.82 5.86C21.38 2.37 18.71 .68 18.71 .68C18.71 .68 16.79 2.6 15.64 3.17C14.42 3.77 13.31 3.93 12.97 3.93C12.74 3.69 12.4 3.45 12 3.36C11.6 3.45 11.26 3.69 11.03 3.93C10.69 3.93 9.58 3.77 8.36 3.17C7.21 2.6 5.29 .68 5.29 .68Z"
+      fill="url(#w-axe-g)" stroke="#5b6b80" stroke-width=".85" stroke-linejoin="round"/>
+  </symbol>
   <symbol id="tc-left" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="tc-right" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="tc-jump" viewBox="0 0 24 24"><path d="M12 20V5m0 0-6 6m6-6 6 6" fill="none" stroke="#ffffff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></symbol>
@@ -845,6 +853,7 @@
             <button class="pick" data-who="player" data-idx="5"><b>6</b><svg class="wico"><use href="#w-disc"/></svg>飞盘</button>
             <button class="pick" data-who="player" data-idx="6"><b>7</b><svg class="wico"><use href="#w-saber"/></svg>双光剑</button>
             <button class="pick" data-who="player" data-idx="7"><b>8</b><svg class="wico"><use href="#w-plasma"/></svg>等离子炮</button>
+            <button class="pick" data-who="player" data-idx="8"><b>9</b><svg class="wico"><use href="#w-axe"/></svg>战斧</button>
             <button class="pick random" data-who="player" data-idx="-1"><b>?</b><svg class="wico"><use href="#w-random"/></svg>随机武器</button>
           </div>
           <div class="foe-note" data-join-note>第 1 位放玩家时用键盘操作，其余位置是 AI 队友</div>

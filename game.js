@@ -493,7 +493,7 @@
     },
     // 命中：按武器材质分金属与钝击
     hit: (heavy, id) => {
-      const metal = id === 'sword' || id === 'saber' || id === 'plasma' || id === 'spear';
+      const metal = id === 'sword' || id === 'saber' || id === 'plasma' || id === 'spear' || id === 'axe';
       if (metal) {
         clang(heavy ? 760 : 1040, heavy ? .26 : .16, heavy ? .055 : .04);
         thud(heavy ? 84 : 120, .15, heavy ? .1 : .07);
@@ -639,6 +639,15 @@
       projSpeed: 730, projGravity: 0,
       wind: { lean: -9, fa: 56, fb: 16, ba: 44, bb: 24, fl: 14, fk: 12, bl: -10, bk: 8 },
       strike: { lean: 13, fa: 74, fb: 6, ba: 56, bb: 20, fl: -10, fk: 12, bl: 14, bk: 10 },
+    },
+    {
+      // 战斧：慢、重、单发高伤。每次出手有 25% 概率直接砸开格挡；
+      // 空中出手改成跳劈——整个人快速下坠，斧刃朝下劈向脚下目标
+      id: 'axe', name: '战斧', tag: '破防', damage: 27, range: 112, speed: .58, type: 'melee', knock: 390, color: '#7c2d12',
+      skill: { name: '开山巨劈', cd: 12, desc: '蓄力劈地 · 破防眩晕' },
+      // 起手把斧头抡到脑后，劈下时整个上身压向前、斧刃收在身前
+      wind: { lean: -20, head: -8, fa: 170, fb: 26, ba: 134, bb: 38, fl: 18, fk: 6, bl: -24, bk: 16 },
+      strike: { lean: 26, head: 10, fa: 82, fb: -26, ba: 44, bb: -30, fl: -16, fk: 16, bl: 22, bk: 16 },
     },
   ];
 
@@ -832,6 +841,15 @@
     const wind = P(w.wind), strike = P(w.strike);
     if (a.type === 'heavy') { wind.lean *= 1.35; strike.lean *= 1.3; strike.fk *= 1.2; }
     const rest = P({ lean: f.grounded ? 2 : -3 });
+    // 战斧跳劈：空中先把斧头抡到头顶，再整条手臂往下砸，斧刃始终朝下
+    if (w.id === 'axe' && a.air) {
+      const jw = P({ lean: -26, head: -12, fa: 178, fb: 20, ba: 142, bb: 30, fl: 30, fk: 44, bl: -32, bk: 52, crouch: -4 });
+      const js = P({ lean: 36, head: 14, fa: 96, fb: -84, ba: 64, bb: -76, fl: 20, fk: 26, bl: -24, bk: 38, crouch: 6 });
+      if (t < .3) return blendPose(rest, jw, ease(t / .3));
+      if (t < .52) return blendPose(jw, js, ease((t - .3) / .22));
+      const k = clamp((t - .52) / .48, 0, 1);
+      return blendPose(js, rest, ease(k));
+    }
     if (t < .26) return blendPose(rest, wind, ease(t / .26));
     if (t < .48) return blendPose(wind, strike, ease((t - .26) / .22));
     // 收招时略微过冲再回落，手臂有跟随之势而不是硬邦邦地弹回
@@ -856,6 +874,18 @@
     }
     if (s.id === 'gun') return P({ lean: 11, fa: 76, fb: 4, ba: 58, bb: 16, fl: -4, fk: 10, bl: 8, bk: 10 });
     if (s.id === 'saberShock') return P({ lean: 13, fa: 84, fb: 8, ba: 70, bb: 12, fl: 10, fk: 10, bl: -10, bk: 10 });
+    if (s.id === 'axeSlam') {
+      // 前半段举斧蓄力（后仰、双臂过顶），后半段整个人压下去把斧刃劈到地面
+      if (s.t < .5) {
+        const k = clamp(s.t / .5, 0, 1);
+        return P({ lean: -28 - 4 * Math.sin(k * Math.PI), head: -12, fa: 184, fb: 16, ba: 148, bb: 28, fl: 22, fk: 4, bl: -28, bk: 16, crouch: 2 });
+      }
+      const k = clamp((s.t - .5) / .62, 0, 1);
+      return blendPose(
+        P({ lean: 40, head: 16, fa: 90, fb: -66, ba: 56, bb: -58, fl: 12, fk: 18, bl: -26, bk: 32, crouch: 16 }),
+        P({ lean: 22, fa: 72, fb: -42, ba: 34, bb: -32, fl: -4, fk: 14, bl: 12, bk: 18, crouch: 9 }),
+        ease(k));
+    }
     const st = P(f.weapon.strike); st.lean *= 1.15; st.fa *= 1.08; return st;
   }
 
@@ -1197,16 +1227,28 @@
     if (f.isBoss && f.weaponB) { const tmp = f.weapon; f.weapon = f.weaponB; f.weaponB = tmp; }
     const w = f.weapon;
     const st = weaponStats(f, w);
+    // 战斧跳劈：空中轻击改为「快速下坠 + 向下劈砍」，伤害与击退都更高
+    const airChop = !f.grounded && w.id === 'axe' && type !== 'heavy';
     const step = type === 'light' && f.comboTimer > 0 ? Math.min(3, f.comboStep + 1) : 1;
-    const dur = st.speed * (type === 'heavy' ? 1.6 : 1) * (1 - (step - 1) * .05) * (f.enraged ? .78 : 1);
+    const dur = st.speed * (type === 'heavy' ? 1.6 : 1) * (1 - (step - 1) * .05) * (f.enraged ? .78 : 1) * (airChop ? .84 : 1);
     f.attack = {
       type, step, weapon: w, t: 0, dur,
-      dmg: st.damage * (type === 'heavy' ? 1.7 : 1) * (1 + (step - 1) * .2) * f.dmgMult * (f.enraged ? 1.12 : 1),
+      air: airChop,
+      // 每次出手独立掷一次：25% 概率直接破除对手格挡
+      guardBreak: w.id === 'axe' && Math.random() < .25,
+      dmg: st.damage * (type === 'heavy' ? 1.7 : 1) * (1 + (step - 1) * .2) * f.dmgMult * (f.enraged ? 1.12 : 1) * (airChop ? 1.5 : 1),
       // 近战触及随体型放大，长手长脚配长兵器才不会「刀到了却没打中」
       range: st.range * (type === 'heavy' ? 1.15 : 1) * (w.type === 'melee' ? f.sizeMul : 1),
-      knock: st.knock * (type === 'heavy' ? 1.35 : .68),
+      knock: st.knock * (type === 'heavy' ? 1.35 : .68) * (airChop ? 1.4 : 1),
       hit: false, spawned: false,
     };
+    if (airChop) {
+      // 跳劈起手先在半空把斧头举起来，真正的加速下坠交给 updateAttack 在挥砍那一刻触发
+      f.vx = f.facing * Math.max(Math.abs(f.vx) * .4, 190);
+      f.squash = Math.min(f.squash, -.12);
+      f.squashV = 0;
+    }
+
     // 单手形态：每次出手有概率附带短时弹反罩，挥剑即可弹反来招
     if (w.id === 'saber' && saberFormOf(f) === 'single' && Math.random() < .45) {
       f.parryT = Math.max(f.parryT, .14);
@@ -1277,6 +1319,7 @@
     discMulti: 20,
     saberShock: 20,
     plasmaBurst: 20,
+    axeSlam: 34,     // 1.1s 蓄力劈地，最慢也最抗打断
   };
   function skillCharge(f, w = f.weapon) {
     const cd = f.skillCd[w.id] || 0;
@@ -1367,6 +1410,11 @@
       }
       case 'plasma': // 连发：0.72 秒内连续射出三颗能量弹
         f.skillState = { id: 'plasmaBurst', t: 0, dur: .72, tick: .06, shots: 0 };
+        break;
+      case 'axe': // 开山巨劈：举斧蓄力 0.5 秒，随后劈地 + 贴地冲击波
+        f.skillState = { id: 'axeSlam', t: 0, dur: 1.12, slam: false };
+        f.vx *= .25;
+        SFX.swap();
         break;
     }
     // 技能霸体：出手期间挨打不会被打散，韧性削光才破招（越慢的技能越抗打）
@@ -1466,6 +1514,48 @@
             speed: 780, vy: (s.shots - 2) * 30, explodeR: 98,
           });
         }
+      } else if (s.id === 'axeSlam') {
+      // 蓄力 0.5 秒：站定举斧，斧刃聚光，气流与碎石往斧头汇
+      if (s.t < .5) {
+        f.vx = lerp(f.vx, 0, 1 - Math.exp(-dt * 16));
+        if (Math.random() < dt * 42) {
+          const ang = rand(-Math.PI, Math.PI), r = rand(26, 54);
+          const ax = f.x + f.facing * 24, ay = f.y - 120;
+          particles.push({
+            x: ax + Math.cos(ang) * r, y: ay + Math.sin(ang) * r * .72,
+            vx: -Math.cos(ang) * r * 3.2, vy: -Math.sin(ang) * r * 2.6 - 24,
+            life: .22, max: .22, color: Math.random() < .5 ? '#fbbf24' : '#fde68a',
+            size: rand(1.4, 3.2), g: 0,
+          });
+        }
+      }
+      if (!s.slam && s.t >= .5) {
+        s.slam = true;
+        const hx = f.x + f.facing * 78, hy = f.y - 6;
+        rings.push({ x: hx, y: hy, t: 0, dur: .52, heavy: true });
+        sparks(hx, hy, f.facing, 28, '#fbbf24');
+        sparks(hx, hy, -f.facing, 12, '#fde68a');
+        dust(hx, f.y, 22, '#d6c3a1');
+        shake = Math.max(shake, 20);
+        hitstop = Math.max(hitstop, .08);
+        SFX.boom();
+        // 近身直击：破防 + 眩晕
+        for (const t of foes(f)) {
+          const fwd = (t.x - f.x) * f.facing;
+          if (fwd > -46 && fwd < 176 && Math.abs(t.y - f.y) < 150) {
+            const hp0 = t.hp;
+            dealHit(f, t, 46 * f.dmgMult, 620, true, t.x, t.y - 56, true, true);
+            if (t.hp < hp0 && !t.dead) paralyze(t, 1.2);
+          }
+        }
+        // 贴地地裂波：沿地面向前推进，命中即破防眩晕
+        projectiles.push({
+          x: hx, y: f.y - 4, vx: f.facing * 700, vy: 0, gravity: 0,
+          dmg: 32 * f.dmgMult, knock: 480, heavy: true,
+          owner: f, type: 'axeWave', life: 1.05, color: '#f59e0b',
+          skill: true, burst: true, stun: 1.1, hitSet: [],
+        });
+      }
       }
     if (s.t >= s.dur) f.skillState = null;
   }
@@ -2259,22 +2349,43 @@
       f.parryT = Math.max(f.parryT, .11);
       f.saberGuardT = Math.max(f.saberGuardT, .13);
     }
+    // 跳劈：举斧到位后整个人加速下坠，斧刃跟着一起落下去
+    if (a.air && !a.dived && p >= .26) {
+      a.dived = true;
+      f.vy = Math.max(f.vy, 950);
+      f.vx *= .35;
+      shake = Math.max(shake, 5);
+      dust(f.x, f.y, 6, '#cbd5e1');
+    }
     const spawnAt = a.weapon.id === 'plasma' ? .62 : .40;
     if (!a.spawned && a.weapon.type === 'projectile' && p >= spawnAt) {
       a.spawned = true;
       if (a.weapon.id === 'disc') spawnDisc(f, a, false);
       else spawnProjectile(f, a);
     }
-    if (!a.hit && a.weapon.type === 'melee' && p >= .29 && p <= .60) {
+    if (!a.hit && a.weapon.type === 'melee' && p >= (a.air ? .26 : .29) && p <= (a.air ? .74 : .60)) {
       // 一次挥砍可以同时扫到多个对手（多敌人时前排一起吃伤害）
       for (const t of foes(f)) {
         // 大体型目标：命中盒按体型向外扩，否则刀刃停在身上却判不中
         const pad = (t.sizeMul - 1) * 34;
         const forward = (t.x - f.x) * f.facing;
-        const dy = Math.abs(f.y - t.y);
-        if (forward > -14 - pad && forward < a.range + pad && dy < 95 + pad && !(t.slideT > 0 && a.type !== 'heavy')) {
+        // 跳劈是往下砍的：判定「脚下」的目标，不再要求双方身体大致等高
+        const inY = a.air
+          ? (t.y > f.y - 90 - pad && t.y < f.y + 190 + pad)
+          : Math.abs(f.y - t.y) < 95 + pad;
+        if (forward > -14 - pad && forward < a.range + pad && inY && !(t.slideT > 0 && a.type !== 'heavy')) {
           a.hit = true;
-          dealHit(f, t, a.dmg, a.knock, a.type === 'heavy', f.x + f.facing * Math.min(forward, a.range), t.y - 54);
+          dealHit(f, t, a.dmg, a.knock, a.type === 'heavy' || a.air,
+            f.x + f.facing * Math.min(forward, a.range), t.y - 54, false, a.guardBreak);
+          if (a.air) {
+            // 砍中后继续加速砸向地面，落地那一下才算收招
+            f.vy = Math.max(f.vy, 900);
+            f.vx *= .35;
+            shake = Math.max(shake, 12);
+            hitstop = Math.max(hitstop, .05);
+            rings.push({ x: t.x, y: t.y - 24, t: 0, dur: .34, heavy: true });
+            dust(t.x, t.y, 12, '#cbd5e1');
+          }
         }
       }
     }
@@ -2594,7 +2705,7 @@
     initAudio();
   }
 
-  function dealHit(attacker, target, dmg, knock, heavy, hx, hy, burst = false) {
+  function dealHit(attacker, target, dmg, knock, heavy, hx, hy, burst = false, guardBreak = false) {
     // 局末结算阶段冻结伤害，防止结算后继续改变血量或触发二次判定
     if (gameState !== 'playing') return;
     // burst：同一技能齐射的多发投射物，彼此不再被上一发的无敌帧吃掉
@@ -2604,7 +2715,20 @@
     const omniGuard = target.saberGuardT > 0;
     const guarding = target.blocking || omniGuard;
     if (guarding && (front || omniGuard)) {
-      if (target.parryT > 0) {
+      if (guardBreak) {
+        // 破防：战斧这一类重兵器直接把格挡砸开，弹反也来不及举，
+        // 之后照常按全额伤害结算，并给目标一段无法立刻再举盾的空窗
+        target.blocking = false; target.parryT = 0; target.saberGuardT = 0;
+        target.saberPulseT = 0; target.aiBlockT = 0;
+        target.blockCd = Math.max(target.blockCd, .45);
+        target.blockFlash = .5;
+        rings.push({ x: hx, y: hy, t: 0, dur: .4, heavy: true });
+        sparks(hx, hy, target.facing, 18, '#fbbf24');
+        floaters.push({ x: target.x, y: target.y - 142, t: 0, dur: .95, text: '破防!', color: '#b91c1c', big: true });
+        hitstop = Math.max(hitstop, .07);
+        shake = Math.max(shake, 12);
+        SFX.block();
+      } else if (target.parryT > 0) {
         // 弹反成功：免伤，攻击者硬直并被震退，自身获得反击增伤
         target.parryT = 0; target.blockCd = .55; target.parryBoostT = 2.2; target.blockFlash = .5;
         attacker.hitstun = Math.max(attacker.hitstun, heavy ? .7 : .5);
@@ -2619,6 +2743,7 @@
         SFX.parry();
         return;
       }
+      if (!guardBreak) {
       // 普通格挡：伤害与击退大幅削减，不进硬直、不打断动作
       const reduced = Math.max(1, Math.round(dmg * .22));
       target.hp = Math.max(0, target.hp - reduced);
@@ -2637,6 +2762,7 @@
       if (!target.isPlayer) target.aiCounterT = .55;
       if (target.hp <= 0) { onDefeat(attacker, target); }
       return;
+      }
     }
     // 弹反击增伤：下一次命中附带额外伤害
     if (attacker.parryBoostT > 0) { dmg *= 1.4; attacker.parryBoostT = 0; }
@@ -2804,6 +2930,31 @@
           explodePlasma(p);
           projectiles.splice(i, 1);
         }
+        continue;
+      }
+      // 地裂波：贴地推进，沿途每个目标只吃一次，命中即破防眩晕
+      if (p.type === 'axeWave') {
+        p.x += p.vx * dt; p.life -= dt;
+        p.trail = (p.trail || 0) - dt;
+        if (p.trail <= 0) {
+          p.trail = .045;
+          particles.push({
+            x: p.x + rand(-10, 10), y: p.y + rand(-8, 2),
+            vx: -Math.sign(p.vx) * rand(50, 150), vy: rand(-210, -50),
+            life: .42, max: .42, color: Math.random() < .5 ? '#fbbf24' : '#cbb89a',
+            size: rand(2, 4.6), g: 900,
+          });
+        }
+        for (const t of foes(p.owner)) {
+          if (p.hitSet.indexOf(t) >= 0) continue;
+          if (Math.abs(p.x - t.x) > 48 * t.sizeMul) continue;
+          if (p.y < t.y - 128 * t.sizeMul || p.y > t.y + 14) continue;
+          p.hitSet.push(t);
+          const hp0 = t.hp;
+          dealHit(p.owner, t, p.dmg, p.knock, true, t.x, t.y - 48, true, true);
+          if (t.hp < hp0 && !t.dead) paralyze(t, p.stun || 1);
+        }
+        if (p.life <= 0 || p.x < 20 || p.x > WORLD_W - 20) projectiles.splice(i, 1);
         continue;
       }
       if (p.disc) { p.life -= dt; updateDisc(p, dt); }
@@ -3260,9 +3411,12 @@
     } else if (w.id === 'plasma') {
       // 待机把炮口抬平，出招才随手臂角度
       rot = lerp(rot, 0, clamp(f.plasmaAim, 0, 1));
+    } else if (w.id === 'axe') {
+      // 战斧又长又沉：待机 / 跑动时把斧头扛到肩上，斧刃不会插进地面
+      if (!f.attack && !f.skillState) rot -= 1.62;
     }
     // 副手近战长兵器：再向外撇一点，避免枪杆横穿身体
-    if (back && (w.id === 'spear' || w.id === 'sword')) rot += .34;
+    if (back && (w.id === 'spear' || w.id === 'sword' || w.id === 'axe')) rot += .34;
     ctx.rotate(rot);
     ctx.lineCap = 'round'; ctx.lineJoin = 'round';
     if (w.id === 'fist') {
@@ -3358,6 +3512,110 @@
       ctx.fillStyle = '#2b3542';
       ctx.beginPath(); ctx.roundRect(-14.4, -4.4, 3.0, 8.8, 1.4); ctx.fill();
       ctx.strokeStyle = 'rgba(10,14,22,.8)'; ctx.lineWidth = .8; ctx.stroke();
+    } else if (w.id === 'axe') {
+      // 战斧：细长木柄 + 宽大对称双刃斧头（轮廓按参考图的矢量剪影还原）。
+      // 剪影要点：四个朝外的尖角、两条外凸长弧刃口、近端 / 远端各一处深凹肩线，
+      // 远端凹口正中留一个小尖。蓄力（开山巨劈）时斧刃周围聚起琥珀色能量
+      const chg = (f.skillState && f.skillState.id === 'axeSlam' && f.skillState.t < .54)
+        ? clamp(f.skillState.t / .5, 0, 1) : 0;
+      // 握点往斧头方向挪一点：待机时斧刃不会插进地面
+      ctx.translate(-7, 0);
+      // ---- 木柄 ----
+      ctx.strokeStyle = localGrad('axHaft', () => {
+        const q = ctx.createLinearGradient(0, -3.6, 0, 3.6);
+        q.addColorStop(0, '#c49458'); q.addColorStop(.34, '#8e5626'); q.addColorStop(1, '#331c0c');
+        return q;
+      });
+      ctx.lineWidth = 6.2; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(-27, 0); ctx.lineTo(56, 0); ctx.stroke();
+      // 柄身受光侧高光
+      ctx.strokeStyle = 'rgba(255,226,180,.22)'; ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.moveTo(-26, -2.2); ctx.lineTo(55, -2.2); ctx.stroke();
+      // 握把缠绳
+      ctx.strokeStyle = 'rgba(26,14,5,.42)'; ctx.lineWidth = 1;
+      for (let i = 0; i < 5; i++) {
+        const x = -23 + i * 3.4;
+        ctx.beginPath(); ctx.moveTo(x, -3.4); ctx.lineTo(x + 2.2, 3.4); ctx.stroke();
+      }
+      // 柄尾配重
+      ctx.fillStyle = '#3d4959';
+      ctx.beginPath(); ctx.roundRect(-30, -4.2, 5.4, 8.4, 2); ctx.fill();
+      ctx.strokeStyle = 'rgba(6,10,18,.8)'; ctx.lineWidth = .9; ctx.stroke();
+      // ---- 斧眼铁箍：夹在柄与斧头之间，只从近端凹口露出来 ----
+      ctx.fillStyle = localGrad('axSocket', () => {
+        const q = ctx.createLinearGradient(0, -6.4, 0, 6.4);
+        q.addColorStop(0, '#9aa6b6'); q.addColorStop(.42, '#4a5568'); q.addColorStop(1, '#1b2431');
+        return q;
+      });
+      ctx.beginPath(); ctx.roundRect(37, -6.2, 13.5, 12.4, 2.4); ctx.fill();
+      ctx.strokeStyle = 'rgba(8,12,20,.85)'; ctx.lineWidth = 1; ctx.stroke();
+      // ---- 斧头 ----
+      // 一条闭合轮廓画完整个剪影：四个朝外的尖角、两条外凸的长弧刃口、
+      // 近端 / 远端各一处深凹肩线，远端凹口正中收出一个小尖。
+      // 只做一次填充 + 一次描边，内部不留任何接缝，轮廓线才能严丝合缝地贴住刃口
+      const headPath = () => {
+        ctx.beginPath();
+        ctx.moveTo(70.22, -23.56);                                       // 远端上尖角
+        ctx.bezierCurveTo(70.22, -23.56, 64.6, -32.9, 52.98, -34.46);    // 上刃口 · 远端半
+        ctx.bezierCurveTo(44.78, -35.56, 31.95, -24.32, 31.95, -24.32);  // 上刃口 · 近端半
+        ctx.bezierCurveTo(31.95, -24.32, 41.03, -20.64, 42.62, -16.83);  // 上肩线
+        ctx.bezierCurveTo(44.7, -11, 45.4, -3.4, 45.4, 0);               // 近端凹口 · 上侧
+        ctx.bezierCurveTo(45.4, 3.4, 44.7, 11, 42.62, 16.83);            // 近端凹口 · 下侧
+        ctx.bezierCurveTo(41.03, 20.64, 31.95, 24.32, 31.95, 24.32);     // 下肩线
+        ctx.bezierCurveTo(31.95, 24.32, 44.78, 35.56, 52.98, 34.46);     // 下刃口 · 近端半
+        ctx.bezierCurveTo(64.6, 32.9, 70.22, 23.56, 70.22, 23.56);       // 下刃口 · 远端半
+        ctx.bezierCurveTo(70.22, 23.56, 63.83, 16.82, 61.95, 12.77);     // 远端凹口 · 下侧
+        ctx.bezierCurveTo(59.95, 8.48, 59.4, 4.6, 59.4, 3.4);            // 收入中央小尖根部
+        ctx.bezierCurveTo(60.2, 2.6, 61.0, 1.4, 61.3, 0);                // 中央小尖 · 下半
+        ctx.bezierCurveTo(61.0, -1.4, 60.2, -2.6, 59.4, -3.4);           // 中央小尖 · 上半
+        ctx.bezierCurveTo(59.4, -4.6, 59.95, -8.48, 61.95, -12.77);      // 远端凹口 · 上侧
+        ctx.bezierCurveTo(63.83, -16.82, 70.22, -23.56, 70.22, -23.56);  // 回到远端上尖角
+        ctx.closePath();
+      };
+      ctx.fillStyle = localGrad('axBlade', () => {
+        const q = ctx.createLinearGradient(30, -36, 30, 36);
+        q.addColorStop(0, '#eef4fa'); q.addColorStop(.22, '#c3d0e0');
+        q.addColorStop(.5, '#8b9db2'); q.addColorStop(.76, '#55677d'); q.addColorStop(1, '#26303d');
+        return q;
+      });
+      headPath(); ctx.fill();
+      // 刃口高光：拿剪影本身当裁剪区，白边再宽也只会留在刃口内侧，
+      // 不会在斧刃外面糊出一圈浮光
+      const edge = (s) => {
+        ctx.beginPath();
+        ctx.moveTo(70.22, 23.56 * s);
+        ctx.bezierCurveTo(70.22, 23.56 * s, 64.6, 32.9 * s, 52.98, 34.46 * s);
+        ctx.bezierCurveTo(44.78, 35.56 * s, 31.95, 24.32 * s, 31.95, 24.32 * s);
+      };
+      ctx.save();
+      headPath(); ctx.clip();
+      // 上瓣迎光，开刃面更宽；下瓣在背光侧，压一档
+      ctx.strokeStyle = 'rgba(255,255,255,.8)'; ctx.lineWidth = 4.6;
+      edge(-1); ctx.stroke();
+      ctx.strokeStyle = 'rgba(255,255,255,.42)'; ctx.lineWidth = 3.6;
+      edge(1); ctx.stroke();
+      ctx.restore();
+      // 暗轮廓压在最外层，沿着刃口把剪影收干净
+      ctx.strokeStyle = 'rgba(9,14,22,.92)'; ctx.lineWidth = 1.1;
+      headPath(); ctx.stroke();
+      // 斧眼铆钉：暗环 + 亮心
+      ctx.fillStyle = 'rgba(20,28,40,.55)';
+      ctx.beginPath(); ctx.arc(48.6, 0, 2.4, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#cfd9e4';
+      ctx.beginPath(); ctx.arc(48.6, 0, 1.5, 0, Math.PI * 2); ctx.fill();
+      // 蓄力光：斧刃外圈聚能
+      if (chg > 0) {
+        const rr = 20 + chg * 16;
+        const g = ctx.createRadialGradient(52, 0, 3, 52, 0, rr);
+        g.addColorStop(0, `rgba(255,247,214,${.6 * chg})`);
+        g.addColorStop(.45, `rgba(251,191,36,${.32 * chg})`);
+        g.addColorStop(1, 'rgba(251,191,36,0)');
+        ctx.fillStyle = g;
+        ctx.beginPath(); ctx.arc(52, 0, rr, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = `rgba(255,251,235,${.72 * chg})`;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.arc(52, 0, rr * .74, -1.1, 1.9); ctx.stroke();
+      }
     } else if (w.id === 'spear') {
       // 长枪：杆身圆柱受光 + 缠绳节，枪头做 socket + 双面刃 + 脊线，喉部一撮红缨
       const shaft = () => {
@@ -4311,6 +4569,38 @@
         ctx.strokeStyle = 'rgba(71,85,105,.55)'; ctx.lineWidth = 2;
         ctx.beginPath(); ctx.moveTo(-20, 0); ctx.quadraticCurveTo(18, -30, 70, -12); ctx.stroke();
         ctx.beginPath(); ctx.moveTo(-20, 0); ctx.quadraticCurveTo(18, 30, 70, 12); ctx.stroke();
+      } else if (p.type === 'axeWave') {
+        // 开山巨劈的地裂波：贴地推进的半月形冲击波 + 地面裂缝
+        const dir = Math.sign(p.vx) || 1;
+        const k = clamp(p.life / 1.05, 0, 1);
+        ctx.translate(p.x, p.y);
+        ctx.scale(dir, 1);
+        // 身后的地面裂缝
+        ctx.strokeStyle = `rgba(92,68,45,${.55 * k})`;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(-62, 0); ctx.lineTo(-44, -3); ctx.lineTo(-30, 1); ctx.lineTo(-14, -2); ctx.lineTo(0, 1);
+        ctx.stroke();
+        // 半月形冲击波：前沿薄、后沿厚
+        const wg = ctx.createLinearGradient(-6, -66, 46, 6);
+        wg.addColorStop(0, `rgba(253,230,138,${.08 * k})`);
+        wg.addColorStop(.42, `rgba(251,191,36,${.55 * k})`);
+        wg.addColorStop(1, `rgba(255,250,226,${.88 * k})`);
+        ctx.fillStyle = wg;
+        ctx.beginPath();
+        ctx.moveTo(-16, 4);
+        ctx.quadraticCurveTo(2, -72, 52, -60);
+        ctx.quadraticCurveTo(30, -26, 34, 4);
+        ctx.closePath();
+        ctx.fill();
+        // 波前亮边
+        ctx.strokeStyle = `rgba(255,252,240,${.92 * k})`;
+        ctx.lineWidth = 2.4;
+        ctx.beginPath(); ctx.moveTo(-14, 2); ctx.quadraticCurveTo(4, -68, 52, -60); ctx.stroke();
+        // 内层气浪
+        ctx.strokeStyle = `rgba(251,191,36,${.5 * k})`;
+        ctx.lineWidth = 7;
+        ctx.beginPath(); ctx.moveTo(-4, 2); ctx.quadraticCurveTo(14, -46, 40, -40); ctx.stroke();
       } else if (p.type === 'saberThrow') {
         // 双刃光剑整体旋转飞行
         ctx.translate(p.x, p.y);
@@ -4521,7 +4811,7 @@
     const fixed = !training && MODES[gameMode].fixedWeapon;
     // 普通对战只显示本局实际装备的那一把（随机配置时显示本局抽到的手牌）
     const shownWeapons = fixed ? [player.weapon] : WEAPONS;
-    const bw = shownWeapons.length >= 8 ? 104 : 112, gap = 8, total = shownWeapons.length * bw + (shownWeapons.length - 1) * gap;
+    const bw = shownWeapons.length >= 9 ? 94 : shownWeapons.length >= 8 ? 104 : 112, gap = 8, total = shownWeapons.length * bw + (shownWeapons.length - 1) * gap;
     const sx = (W - total) / 2, sy = H - 72;
     shownWeapons.forEach((w, i) => {
       const gx = sx + i * (bw + gap), active = player.weapon === w;
