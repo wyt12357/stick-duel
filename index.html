@@ -131,10 +131,10 @@
   .overlay .tag::before, .overlay .tag::after { content: ''; width: 26px; height: 1px; background: var(--line); }
 
   /* ---------- 模式选择 ---------- */
-  .modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; width: min(980px, 96%); }
+  .modes { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; width: min(1150px, 97%); }
   .mode {
     position: relative; overflow: hidden; cursor: pointer; text-align: left;
-    padding: 18px 20px 16px; color: var(--ink);
+    padding: 17px 17px 15px; color: var(--ink);
     background: var(--card); border: 1px solid var(--line); border-radius: 16px;
     box-shadow: 0 6px 18px -12px rgba(16, 32, 56, .25);
     transition: transform .16s ease, box-shadow .16s ease, border-color .16s ease, background .16s ease;
@@ -147,6 +147,18 @@
   .mode[data-mode="normal"]::before { background: var(--cyan); }
   .mode[data-mode="boss"]::before { background: linear-gradient(180deg, #b91c1c, #f59e0b); }
   .mode[data-mode="boss"] { background: linear-gradient(155deg, #fff8f7, #fdf1ee); border-color: #f0d5cf; }
+  .mode[data-mode="gods"]::before { background: linear-gradient(180deg, #fbbf24, #b45309); }
+  .mode[data-mode="gods"] {
+    background: linear-gradient(155deg, #fffdf4, #fdf5e0); border-color: #efe0b5;
+    box-shadow: 0 6px 22px -14px rgba(180, 83, 9, .45);
+  }
+  .mode[data-mode="gods"]:hover { box-shadow: 0 22px 44px -22px rgba(180, 83, 9, .55); }
+  .mode[data-mode="gods"] .mt i {
+    color: #a16207;
+    background: linear-gradient(145deg, #fffbeb, #fdf0c8);
+    box-shadow: inset 0 0 0 1px rgba(161, 98, 7, .2);
+  }
+  .mode[data-mode="gods"] .mb { color: #92400e; background: #fffbeb; border-color: #fde68a; }
   .mode:hover {
     transform: translateY(-4px); background: #fff; border-color: #cfd8e5;
     box-shadow: 0 22px 44px -24px rgba(16, 32, 56, .4);
@@ -814,6 +826,11 @@
           <div class="mt"><i>☠</i>BOSS 战</div>
           <div class="md">单挑双持首领：体型更大、血量更厚，左右手各一把武器轮流出手，半血后狂暴。</div>
           <span class="mb">一场定胜负 · 得分不累积</span>
+        </button>
+        <button class="mode" data-mode="gods">
+          <div class="mt"><i>✦</i>诸神模式</div>
+          <div class="md">加强版普通对战：双方血量近两倍，长枪化为神器「诸神·长枪」，敌人会读招、抓破绽、卡技能。</div>
+          <span class="mb">神器 · 诸神·长枪 · 三段冲刺 / 八连戳刺</span>
         </button>
       </div>
       <div class="hint">选择一个模式开始 · 战斗中按 Esc 可返回这里</div>

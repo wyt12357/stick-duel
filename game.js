@@ -651,6 +651,34 @@
     },
   ];
 
+  // ---------- 诸神模式：唯一的诸神武器 ----------
+  // 诸神模式里只有长枪是真正的神器「诸神·长枪」：伤害、攻速、击退、技能冷却全部上调。
+  // id 保持不变，所以动作姿势、武器绘制、弹道分支都直接复用，不用再写一份。
+  // 其余武器在诸神模式里仍是普通形态，不额外加成、也不带「诸神·」前缀。
+  const GODS_SPEAR_NAME = '诸神·长枪';
+  function godWeapon(w) {
+    const g = Object.assign({}, w, {
+      god: true,
+      name: GODS_SPEAR_NAME,
+      damage: Math.round(w.damage * 1.3),
+      speed: +(w.speed * .86).toFixed(3),
+      knock: Math.round(w.knock * 1.12),
+      skill: { name: '诸神·随机突刺', cd: 12, desc: '突进穿刺 / 连环戳刺' },
+      // 诸神·长枪仍然是「突进穿刺 / 连环戳刺」两招随机抽取，两招各自强化：
+      // 突进穿刺 → 贯穿全场边缘折返的三段冲刺；连环戳刺 → 八连刺，末击击退 + 僵直 1.5 秒
+      skills: [
+        { id: 'rush', name: '诸神·突进穿刺', desc: '贯穿冲刺 ×3' },
+        { id: 'combo', name: '诸神·连环戳刺', desc: '八连刺 · 末击僵直 1.5 秒' },
+      ],
+    });
+    return g;
+  }
+  // 只有长枪换神铸形态，其余保持原样
+  const GODS_WEAPONS = WEAPONS.map(w => (w.id === 'spear' ? godWeapon(w) : w));
+  function godMode() { return gameMode === 'gods' && !training; }
+  function weaponPool() { return godMode() ? GODS_WEAPONS : WEAPONS; }
+  function poolWeapon(i) { const p = weaponPool(); return p[i] || p[1]; }
+
   // 双光剑形态：双手=左右手各一把、极快但范围小；单手=剑柄对接成双刃长兵器、慢但范围大、击退更猛
   const SABER_FORMS = {
     dual:   { name: '双手', tag: '双手·极速', damage: 8, range: 72, speed: .17, knock: 120 },
@@ -868,11 +896,26 @@
       const jab = Math.sin(s.t * 52) * 16;
       return P({ lean: 15, head: -3, fa: 92 + jab, fb: 4, ba: -38, bb: -12, fl: 16, fk: 8, bl: -14, bk: 12 });
     }
+    if (s.id === 'godCombo') {
+      // 诸神·连环戳刺：压得更低、刺得更频；第八刺换成整个人前压的上挑
+      if (s.hits >= 8) {
+        return P({ lean: 27, head: 6, fa: 106, fb: -20, ba: -46, bb: -14, fl: 28, fk: 10, bl: -22, bk: 16, crouch: 7 });
+      }
+      const jab = Math.sin(s.t * 66) * 19;
+      return P({ lean: 20, head: -4, fa: 96 + jab, fb: 2, ba: -42, bb: -12, fl: 21, fk: 8, bl: -17, bk: 13, crouch: 6 });
+    }
     if (s.id === 'fist') {
       const swing = Math.sin(s.t * 46) * 28;
       return P({ lean: 17, head: 2, fa: 86 + swing, fb: 6, ba: -42, bb: -10, fl: 8, fk: 12, bl: -12, bk: 10 });
     }
     if (s.id === 'gun') return P({ lean: 11, fa: 76, fb: 4, ba: 58, bb: 16, fl: -4, fk: 10, bl: 8, bk: 10 });
+    if (s.id === 'godRush') {
+      // 三段突刺：整个人压成一条向前的直线，枪尖平举；收招时直起来
+      if (s.phase === 'end') {
+        return P({ lean: 10, head: 2, fa: 78, fb: 2, ba: -30, bb: -20, fl: 18, fk: 12, bl: -16, bk: 12, crouch: 4 });
+      }
+      return P({ lean: 34, head: -6, fa: 96, fb: -2, ba: -52, bb: -18, fl: 44, fk: 8, bl: -40, bk: 16, crouch: 8 });
+    }
     if (s.id === 'saberShock') return P({ lean: 13, fa: 84, fb: 8, ba: 70, bb: 12, fl: 10, fk: 10, bl: -10, bk: 10 });
     if (s.id === 'axeSlam') {
       // 前半段举斧蓄力（后仰、双臂过顶），后半段整个人压下去把斧刃劈到地面
@@ -994,6 +1037,8 @@
   const MIXED_ENEMY_WEAPONS = [1, 2, 4, 5];
 
   const projectiles = [], particles = [], rings = [], floaters = [];
+  // 诸神特效：贯穿斩击的月牙（世界空间）与地面焦痕（贴地）
+  const slashes = [], gouges = [];
   let score = 0, combo = 0, comboTimer = 0, wave = 1, bestCombo = 0;
   let hitstop = 0, hitstopCd = 0, shake = 0, gameState = 'menu', paused = false;
   // 局分：每局只结算一次胜方（玩家胜 +1 / 敌人胜 +1），跨局保留
@@ -1006,6 +1051,8 @@
     normal: { title: '普通对战', desc: '双方各锁定一种武器 · 多局累计比分', fixedWeapon: true },
     // BOSS 战：玩家不锁武器（1-8 随时换），对面只有一个双持巨人，每局血量与伤害递进
     boss:   { title: 'BOSS 战', desc: '单挑双持首领 · 一场定胜负', fixedWeapon: true, boss: true },
+    // 诸神模式：加强版普通对战——双倍血量、神器长枪、反应与决策都更强的敌人
+    gods:   { title: '诸神模式', desc: '诸神·长枪与高血量 · 神枪对决', fixedWeapon: true, gods: true },
   };
   let gameMode = 'mixed';
   // 训练场（按键测试）：真实战斗场景，但没有 AI 敌人，只放一个不会还手的靶子
@@ -1026,10 +1073,11 @@
   // 按配置取武器：随机配置每次调用都重抽，因此每局重建 Fighter 时自然换一把
   // 非法索引（越界 / undefined / NaN）一律回落到黑刃，避免 weapon 为 undefined 把更新循环打断
   function configuredWeapon(idx) {
-    if (idx === RANDOM_PICK) return WEAPONS[Math.floor(Math.random() * WEAPONS.length)];
+    const pool = weaponPool();
+    if (idx === RANDOM_PICK) return pool[Math.floor(Math.random() * pool.length)];
     const i = Math.round(Number(idx));
-    if (!Number.isFinite(i) || i < 0 || i >= WEAPONS.length) return WEAPONS[1];
-    return WEAPONS[i];
+    if (!Number.isFinite(i) || i < 0 || i >= pool.length) return pool[1];
+    return pool[i];
   }
 
   // ---------- 阵营与选目标 ----------
@@ -1183,11 +1231,26 @@
 
     snapCamera();
     projectiles.length = particles.length = rings.length = floaters.length = 0;
+    slashes.length = gouges.length = 0;
     // 多人入场：非玩家角色脚下留一圈冲击波，配合从 0.55 倍放大到原尺寸
     for (const f of fighters) {
       if (f.isPlayer) continue;
       rings.push({ x: f.x, y: f.y - 56, t: 0, dur: .5, heavy: true });
       dust(f.x, f.y, 7, '#cbd5e1');
+    }
+    // 诸神模式：双方血量抬到近两倍（把对拼拉长成来回拉扯），
+    // 神铸武器已在 configuredWeapon 里发到手上，这里再把 AI 的神经反射调快一档
+    if (godMode()) {
+      for (const f of fighters) {
+        f.maxHp = Math.round(f.maxHp * 1.9); f.hp = f.maxHp;
+        f.godAI = !f.isPlayer && !f.isDummy;
+        if (f.godAI) {
+          f.aiReactCd = .12; f.aiParryWin = .2; f.aiThink = .05;
+          f.aiTargetT = 2.6;
+        }
+        f.armorFlash = Math.max(f.armorFlash, .8);
+        rings.push({ x: f.x, y: f.y - 58, t: 0, dur: .8, rgb: '251,191,36', radius: 92, spokes: 8, ringSpokes: true });
+      }
     }
     combo = 0; comboTimer = 0;
     hitstop = 0; shake = 0; paused = false;
@@ -1267,8 +1330,9 @@
     SFX.swing(w.type);
   }
   function switchWeapon(f, idx) {
-    if (f.dead || idx < 0 || idx >= WEAPONS.length || f.weapon === WEAPONS[idx]) return;
-    f.weapon = WEAPONS[idx]; f.attack = null; f.buffer = 0; f.atkCooldown = Math.max(f.atkCooldown, .16);
+    const w = poolWeapon(idx);
+    if (f.dead || idx < 0 || idx >= WEAPONS.length || !w || f.weapon === w) return;
+    f.weapon = w; f.attack = null; f.buffer = 0; f.atkCooldown = Math.max(f.atkCooldown, .16);
     f.saberHoldT = 0; f.saberHoldUsed = false;
     if (f.isPlayer) SFX.swap();
   }
@@ -1316,12 +1380,14 @@
   const SKILL_POISE = {
     fist: 24,        // 0.78s 六连拳，慢所以最韧
     spearCombo: 26,  // 0.72s 连环戳刺
+    godCombo: 30,    // 0.84s 诸神八连刺，最后一击最值钱，不能被轻击随手打断
     spear: 22,
     gun: 20,         // 0.58s 速射，远程，脆一点
     discMulti: 20,
     saberShock: 20,
     plasmaBurst: 20,
     axeSlam: 34,     // 1.1s 蓄力劈地，最慢也最抗打断
+    godRush: 48,     // 诸神三段冲刺：全程霸体，只有吃满韧性才可能被拍下来
   };
   function skillCharge(f, w = f.weapon) {
     const cd = f.skillCd[w.id] || 0;
@@ -1359,6 +1425,49 @@
       }
       case 'spear': { // 使用充能满时已抽取并锁定的技能，释放后重新抽取
         const combo = f.skillPick.spear === 'combo';
+        if (w.god) {
+          // 诸神·长枪两招分开：突进穿刺 = 三段贯穿冲刺；连环戳刺 = 八连刺（末击僵直）
+          if (combo) {
+            f.skillState = { id: 'godCombo', t: 0, dur: .84, tick: 0, hits: 0 };
+            f.vx = f.facing * 240;
+            f.grounded = true; f.vy = 0;
+            // 起手：枪尖收在身侧、金光往枪尖汇，给对手一个「要连刺了」的读招信号
+            rings.push({ x: f.x + f.facing * 34, y: f.y - 62, t: 0, dur: .34, rgb: '251,191,36', radius: 72, spokes: 8, ringSpokes: true });
+            for (let i = 0; i < 12; i++) {
+              const side = i % 2 ? 1 : -1;
+              particles.push({
+                x: f.x + f.facing * rand(20, 96) + side * rand(0, 26), y: f.y - rand(28, 104),
+                vx: -f.facing * rand(180, 520), vy: rand(-120, 90),
+                life: rand(.18, .38), max: .38, color: i % 3 ? '#fbbf24' : '#fde68a',
+                size: rand(1.4, 2.8), g: 260, streak: true,
+              });
+            }
+            shake = Math.max(shake, 5);
+            SFX.swing('spear');
+          } else {
+            // 诸神·长枪：立刻向前贯穿冲刺，撞到地图边缘折返，一共三段
+            f.skillState = {
+              id: 'godRush', t: 0, dur: 9, pass: 0, dir: f.facing,
+              hitSet: [], y: f.y, prevX: f.x, phase: 'dash', endT: 0,
+            };
+            f.grounded = true; f.vy = 0;
+            f.vx = f.facing * 1900;
+            shake = Math.max(shake, 9);
+            // 起手：身后炸一圈金色气浪，给对手一个「要冲了」的读招信号
+            rings.push({ x: f.x - f.facing * 10, y: f.y - 52, t: 0, dur: .42, rgb: '251,191,36', radius: 98, spokes: 10, ringSpokes: true });
+            for (let i = 0; i < 14; i++) {
+              particles.push({
+                x: f.x - f.facing * rand(0, 22), y: f.y - rand(10, 110),
+                vx: -f.facing * rand(150, 640), vy: rand(-200, 120),
+                life: rand(.2, .45), max: .45, color: i % 3 ? '#fbbf24' : '#f59e0b',
+                size: rand(1.5, 3.2), g: 380, streak: true,
+              });
+            }
+            SFX.slide();
+          }
+          rerollSkill(f, w);
+          break;
+        }
         f.skillState = combo
           ? { id: 'spearCombo', t: 0, dur: .72, tick: 0, hits: 0 }
           : { id: 'spear', t: 0, dur: .42, hit: false };
@@ -1420,7 +1529,11 @@
         break;
     }
     // 技能霸体：出手期间挨打不会被打散，韧性削光才破招（越慢的技能越抗打）
-    if (f.skillState) f.skillState.poise = SKILL_POISE[f.skillState.id] || 22;
+    if (f.skillState) {
+      f.skillState.poise = SKILL_POISE[f.skillState.id] || 22;
+      // 诸神三段冲刺：全程真霸体——不扣韧性、不吃硬直，弹反和麻痹也断不了
+      if (f.skillState.id === 'godRush') f.skillState.noBreak = true;
+    }
     return true;
   }
   function updateSkill(f, dt) {
@@ -1462,7 +1575,8 @@
         for (const t of foes(f)) {
           const fwd = (t.x - f.x) * f.facing;
           if (fwd > -18 && fwd < 138 && Math.abs(f.y - t.y) < 108) {
-            dealHit(f, t, 12 * f.dmgMult, 90, false, t.x, t.y - 58);
+            // burst：刺击间隔 0.12s 小于受击无敌帧，不标 burst 会被自己的无敌帧吃掉，六连刺只剩第一下
+            dealHit(f, t, 12 * f.dmgMult, 90, false, t.x, t.y - 58, true);
             hit = true;
           }
         }
@@ -1470,6 +1584,51 @@
         SFX.swing('spear');
       }
       if (f.grounded) dust(f.x, f.y, 1, '#cbd5e1');
+    } else if (s.id === 'godCombo') {
+      // 诸神·连环戳刺：八连刺，比普通版更快（0.095s 一刺）、更远；
+      // 前七刺只压制，第八刺上挑击退并让对方僵直 1.5 秒
+      const MAX = 8;
+      f.vx = lerp(f.vx, f.facing * (s.hits >= MAX ? 20 : 300), 1 - Math.exp(-dt * 15));
+      while (s.hits < MAX && s.t >= s.tick) {
+        s.tick += .095; s.hits++;
+        const fin = s.hits >= MAX;
+        let hit = false;
+        for (const t of foes(f)) {
+          const fwd = (t.x - f.x) * f.facing;
+          if (fwd > -20 && fwd < (fin ? 178 : 152) && Math.abs(t.y - f.y) < 114) {
+            const hp0 = t.hp;
+            // 八连刺同样要标 burst，否则后七刺会被第一刺留下的无敌帧吞掉
+            dealHit(f, t, (fin ? 32 : 12) * f.dmgMult, (fin ? 760 : 88) * (t.knockMult || 1),
+              fin, t.x, t.y - 58, true, fin);
+            hit = true;
+            if (!perfLow) slashes.push({ x: t.x, y: t.y - 58, dir: f.facing, t: 0, dur: fin ? .46 : .16, r: fin ? 124 : 62 });
+            if (fin && !t.dead && t.hp < hp0) {
+              // 末击专属：挑飞 + 1.5 秒僵直（突进穿刺没有这个效果）
+              paralyze(t, 1.5);
+              t.vx = f.facing * 620 * (t.knockMult || 1);
+              t.vy = Math.min(t.vy, -440 * (t.knockMult || 1));
+              t.grounded = false;
+              godPierceFx(t.x, t.y - 58, f.facing, true);
+              hitstop = Math.max(hitstop, .09);
+              shake = Math.max(shake, 14);
+            }
+          }
+        }
+        if (!hit) sparks(f.x + f.facing * 78, f.y - 62, f.facing, 3, '#b45309');
+        // 枪尖金色枪芒：每一刺都甩出一道细光，全程压着金色调
+        if (!perfLow) {
+          for (let i = 0; i < (fin ? 6 : 3); i++) {
+            particles.push({
+              x: f.x + f.facing * rand(78, 128), y: f.y - rand(48, 78),
+              vx: f.facing * rand(240, 720), vy: rand(-90, 60),
+              life: rand(.12, .26), max: .26, color: i % 2 ? '#fbbf24' : '#fde68a',
+              size: rand(1.2, 2.4), g: 120, streak: true,
+            });
+          }
+        }
+        SFX.swing('spear');
+      }
+      if (f.grounded) dust(f.x, f.y, 1, '#fde68a');
     } else if (s.id === 'gun') {
       while (s.shots < 8 && s.t >= s.tick) {
         s.tick += .07; s.shots++;
@@ -1558,8 +1717,136 @@
           skill: true, burst: true, stun: 1.1, hitSet: [],
         });
       }
+      } else if (s.id === 'godRush') {
+        updateGodRush(f, s, dt);
+        return;
       }
     if (s.t >= s.dur) f.skillState = null;
+  }
+
+  // ---------- 诸神·长枪：三段贯穿冲刺 ----------
+  // 贴地直线冲刺到地图边缘 → 折返 → 再冲，一共三段。整条路线上的敌人都会被枪尖贯穿，
+  // 同一段内每人只吃一次；终段命中额外破防、强击退，并让对方僵直 1.5 秒。
+  const GOD_RUSH_PASSES = 3;
+  function updateGodRush(f, s, dt) {
+    s.t += dt;
+    // 收招：三段跑完在原地收枪，留出可以被反打的硬直
+    if (s.phase === 'end') {
+      f.vx = lerp(f.vx, 0, 1 - Math.exp(-dt * 12));
+      s.endT -= dt;
+      if (s.endT <= 0) { f.skillState = null; f.vx *= .3; }
+      return;
+    }
+    // 锁住起手那一帧的脚底高度：跨过缺口、路过平台都不会掉下去
+    f.y = s.y; f.vy = 0; f.grounded = true;
+    f.facing = s.dir;
+    // 三段逐段加速：起手就已经很快，第三段接近 2300px/s，整条路线一眨眼就扫完
+    const spd = 1860 + s.pass * 210;
+    f.vx = s.dir * spd;
+    f.squash = Math.min(f.squash, -.1);
+
+    // 贯穿判定：用「上一帧 → 这一帧」的扫掠区间，单帧位移三十多像素也不会穿人
+    const x0 = s.prevX === undefined ? f.x : s.prevX;
+    const lo = Math.min(x0, f.x) - 30, hi = Math.max(x0, f.x) + 30;
+    const last = s.pass >= GOD_RUSH_PASSES - 1;
+    for (const t of foes(f)) {
+      if (s.hitSet.indexOf(t) >= 0) continue;
+      const pad = (t.sizeMul - 1) * 34;
+      if (t.x + 24 + pad < lo || t.x - 24 - pad > hi) continue;
+      if (Math.abs(t.y - f.y) > 96 + pad) continue;
+      s.hitSet.push(t);
+      const hp0 = t.hp;
+      dealHit(f, t, (last ? 46 : 26) * f.dmgMult, (last ? 780 : 300) * (t.knockMult || 1),
+        true, t.x, t.y - 58, true, last);
+      godPierceFx(t.x, t.y - 58, s.dir, last);
+      if (last && !t.dead && t.hp < hp0) {
+        // 终段：把对手撞得横飞出去。僵直 1.5 秒是「连环戳刺」末击的专属效果，
+        // 突进穿刺只负责位移、打散阵型和破防，不抢另一招的控制权
+        t.vx = s.dir * 900 * (t.knockMult || 1);
+        t.vy = Math.min(t.vy, -470 * (t.knockMult || 1));
+        t.grounded = false;
+        t.hitstun = Math.max(t.hitstun, .55);
+        floaters.push({ x: t.x, y: t.y - 150, t: 0, dur: 1, text: '贯穿', color: '#b45309', big: true });
+        slashes.push({ x: t.x, y: t.y - 58, dir: s.dir, t: 0, dur: .5, r: 132 });
+        hitstop = Math.max(hitstop, .1);
+        shake = Math.max(shake, 16);
+      }
+    }
+    s.prevX = f.x;
+
+    // 拖尾：每帧补两道速度线 + 地面焦痕，三段跑下来整条路都是金色
+    if (!perfLow) {
+      for (let i = 0; i < 2; i++) {
+        particles.push({
+          x: f.x - s.dir * rand(0, 46), y: f.y - rand(14, 96),
+          vx: -s.dir * rand(260, 680), vy: rand(-26, 26),
+          life: .3, max: .3, color: i ? '#fde68a' : '#fbbf24',
+          size: rand(1.5, 3.1), g: 0, streak: true,
+        });
+      }
+      if (Math.random() < .55) {
+        particles.push({
+          x: f.x - s.dir * rand(10, 70), y: f.y - rand(4, 24),
+          vx: -s.dir * rand(80, 260), vy: rand(-70, -10),
+          life: rand(.2, .4), max: .4, color: '#f59e0b',
+          size: rand(2, 4.2), g: 240,
+        });
+      }
+    }
+    gouges.push({ x1: x0, x2: f.x, y: f.y - 1, t: 0, dur: .85, w: 3.6 });
+    if (gouges.length > 150) gouges.shift();
+
+    // 撞到边界：折返继续冲刺；第三段撞边就是收招
+    const edgeL = 62, edgeR = WORLD_W - 62;
+    if ((s.dir > 0 && f.x >= edgeR) || (s.dir < 0 && f.x <= edgeL)) {
+      f.x = clamp(f.x, edgeL, edgeR);
+      s.pass++;
+      if (s.pass >= GOD_RUSH_PASSES) {
+        s.phase = 'end'; s.endT = .36;
+        godRushBounce(f, s, true);
+      } else {
+        s.dir *= -1; s.hitSet.length = 0; s.prevX = f.x;
+        godRushBounce(f, s, false);
+      }
+    }
+  }
+  // 撞边 / 收招的爆发：金环 + 光针 + 地面尘，屏幕也跟着抖一下
+  function godRushBounce(f, s, finish) {
+    const y = f.y - 58;
+    rings.push({ x: f.x, y, t: 0, dur: .62, rgb: '245,158,11', radius: finish ? 190 : 150, spokes: 10, ringSpokes: true });
+    rings.push({ x: f.x, y, t: 0, dur: .38, rgb: '253,230,138', radius: 88, spokes: 8, ringSpokes: true });
+    for (let i = 0; i < 28; i++) {
+      particles.push({
+        x: f.x, y: f.y - rand(0, 120),
+        vx: -s.dir * rand(140, 760), vy: rand(-340, 140),
+        life: rand(.25, .62), max: .62, color: i % 3 ? '#f59e0b' : '#fbbf24',
+        size: rand(1.6, 3.4), g: 520, streak: true,
+      });
+    }
+    particles.push({ x: f.x, y, vx: 0, vy: 0, life: .3, max: .3, color: '#f59e0b', size: 58, g: 0, glow: true });
+    dust(f.x, f.y, 16, '#fde68a');
+    shake = Math.max(shake, finish ? 20 : 17);
+    hitstop = Math.max(hitstop, finish ? .08 : .045);
+    SFX.boom();
+    if (finish) {
+      floaters.push({ x: f.x, y: f.y - 196, t: 0, dur: 1.3, text: '诸神 · 破军', color: '#b45309', big: true });
+    } else {
+      floaters.push({ x: f.x, y: f.y - 186, t: 0, dur: .85, text: s.pass === 1 ? '第二段' : '终段', color: '#92400e', big: true });
+    }
+  }
+  // 贯通的命中瞬间：一道竖直月牙 + 放射光针 + 中心辉光
+  function godPierceFx(x, y, dir, last) {
+    slashes.push({ x, y, dir, t: 0, dur: last ? .42 : .3, r: last ? 104 : 76 });
+    const n = last ? 16 : 10;
+    for (let i = 0; i < n; i++) {
+      const a = rand(-1.4, 1.4), sp = rand(280, 820);
+      particles.push({
+        x, y, vx: Math.cos(a) * sp * dir, vy: Math.sin(a) * sp * .9 - 90,
+        life: rand(.2, .5), max: .5, color: i % 3 ? '#fbbf24' : '#f59e0b',
+        size: rand(1.4, 3.2), g: 420, streak: true,
+      });
+    }
+    particles.push({ x, y, vx: 0, vy: 0, life: .22, max: .22, color: '#f59e0b', size: last ? 40 : 26, g: 0, glow: true });
   }
 
   function handlePlayerInput(f, dt) {
@@ -1778,7 +2065,8 @@
     // 但贴到近处就该直冲目标，否则会为了踩住偏移点而反复进退（远程/近战都一样）
     const flank = Math.abs(target.y - f.y) < 56 && d > 120 ? (f.aiSide || 0) * (f.aiGap || 0) : 0;
     const aimDx = (target.x + flank) - f.x;
-    const diff = 1 + Math.min(wave - 1, 5) * .10;
+    // 诸神模式的敌人：决策节拍更快（更少原地空转、更多抓破绽、更敢接连招）
+    const diff = (1 + Math.min(wave - 1, 5) * .10) * (f.godAI ? 1.45 : 1);
     // 朝向带死区：两人几乎在同一竖直线上时不要每帧翻面，否则看起来像原地左右转身
     // 迎弹格挡期间锁住朝向，不然子弹从别的方向来时下一帧又被目标拽回去，等于背身举剑
     if (!f.dead && f.hitstun <= 0 && !f.skillState && f.aiFaceLockT <= 0 && Math.abs(dx) > 12) f.facing = dx < 0 ? -1 : 1;
@@ -1833,6 +2121,8 @@
       if (plasmaShot) chance = Math.max(chance, Math.min(.8, .55 + (wave - 1) * .04));
       // 双光剑对近战：双刃轮转几乎总能举起来迎击，比空手/长兵器主动得多
       if (source === 'melee' && saber) chance = Math.max(chance, .86);
+      // 诸神模式的敌人读招更准：同样的起手，它们更少站着挨打
+      if (f.godAI) chance = Math.min(.96, chance * 1.25 + .12);
       if (evade && Math.random() < chance) {
         // 正面近战有一定概率改为格挡（含弹反窗口），波次越高越常使用
         let blockChance = source === 'melee' ? Math.min(.55, .28 + (wave - 1) * .04) : 0;
@@ -1843,6 +2133,7 @@
         if (plasmaShot) blockChance = blade ? Math.max(blockChance, .8) : .45;
         // 双光剑近战对刀：举剑迎击是首选，不再有 55% 的上限
         if (!missile && saber) blockChance = .84;
+        if (f.godAI) blockChance = Math.min(.94, blockChance * 1.18 + .06);
         if (blockChance > 0 && Math.random() < blockChance && f.grounded) {
           f.blocking = true;
           if (missile) {
@@ -1882,7 +2173,7 @@
           }
         } else if (evade === 'jump' && f.grounded) { f.vy = -540; f.grounded = false; }
         else if (f.grounded) { f.slideT = .52; f.slideHits = []; f.vx = f.facing * 880; f.pose = slidePose(); SFX.slide(); }
-        f.aiReactCd = rand(.85, 1.5);
+        f.aiReactCd = f.godAI ? rand(.4, .78) : rand(.85, 1.5);
         f.aiMode = 'wait';
       }
     }
@@ -1920,10 +2211,20 @@
 
       // 技能：充能完成后按武器特性与距离择机释放；对手有破绽时几乎必放（打得中）
       const sure = target.hitstun > .18 || target.whiffT > 0 || (behind && d < 320);
-      if (skillReady(f) && f.aiFleeT <= 0 && !lungeBad && Math.random() < (sure ? .95 : Math.min(.85, .35 + (wave - 1) * .06))) {
+      // 诸神模式的敌人会「攒招」：没有破绽时留一手，等对手露出空档再一次性打出来，
+      // 而不是冷却一好就随手放掉
+      const skillChance = f.godAI
+        ? (sure ? 1 : Math.min(.68, .2 + (wave - 1) * .05))
+        : (sure ? .95 : Math.min(.85, .35 + (wave - 1) * .06));
+      if (skillReady(f) && f.aiFleeT <= 0 && !lungeBad && Math.random() < skillChance) {
         const w = f.weapon.id;
+        // 诸神·长枪要按抽到的招式分距离：三段冲刺要留出起跑空间，八连刺则要贴身才打得满
+        const godSpearCombo = w === 'spear' && f.weapon.god && f.skillPick.spear === 'combo';
+        // 诸神·长枪的整体位移很远：突进穿刺起手距离比普通长枪远得多，贴脸反而容易冲过头
         const want = w === 'fist' ? d < 96
-          : w === 'spear' ? (d > 70 && d < 280)
+          : w === 'spear' ? (f.weapon.god
+              ? (godSpearCombo ? (d > 34 && d < 210) : d > 150)
+              : (d > 70 && d < 280))
           : w === 'sword' ? (d > 90 && d < 880)
           : w === 'disc' ? (d > 150 && d < 720)
           : w === 'saber' ? d < 260
@@ -2105,9 +2406,12 @@
         if (f.hazT >= .5) {
           f.hazT = 0;
           hazardDamage(f, 5, '#0284c7');
-          // 短暂电麻：不做整套麻痹表现，避免每 0.5 秒刷一大串特效
-          f.stunT = Math.max(f.stunT, .35);
-          f.attack = null; f.buffer = 0; f.skillState = null;
+          // 短暂电麻：不做整套麻痹表现，避免每 0.5 秒刷一大串特效。
+          // 霸体冲刺不吃电麻，伤害照常掉
+          if (!(f.skillState && f.skillState.noBreak)) {
+            f.stunT = Math.max(f.stunT, .35);
+            f.attack = null; f.buffer = 0; f.skillState = null;
+          }
           sparks(f.x, f.y - 42, 1, 6, '#a5f3fc');
           SFX.zap();
         }
@@ -2362,14 +2666,18 @@
     if (f.spawnFlash > 0) f.spawnFlash = Math.max(0, f.spawnFlash - dt);
     // 残影采样：滑铲与高速击飞时每 45ms 留一格骨架
     f.ghostT -= dt;
+    const godRush = !!(f.skillState && f.skillState.id === 'godRush');
     const wantGhost = !perfLow && (f.slideT > 0 || Math.abs(f.vx) > 470 || (f.hitstun > .18 && Math.abs(f.vx) > 280));
     if (wantGhost && f.ghostT <= 0) {
-      f.ghostT = .045;
+      // 诸神冲刺采样更密、留得更久：跑过去之后整条路上还挂着金色的残影
+      f.ghostT = godRush ? .026 : .045;
       f.ghosts.push({
         x: f.x, y: f.y, pose: Object.assign({}, f.pose), faceX: f.faceX,
-        slide: f.state === 'slide', life: .2, max: .2,
+        slide: f.state === 'slide', life: godRush ? .3 : .2, max: godRush ? .3 : .2,
+        // 诸神冲刺的残影染成金色：和普通滑铲 / 击飞的灰色残影区分开
+        tint: godRush ? '#d97706' : null,
       });
-      if (f.ghosts.length > 4) f.ghosts.shift();
+      if (f.ghosts.length > (godRush ? 11 : 4)) f.ghosts.shift();
     }
     for (let i = f.ghosts.length - 1; i >= 0; i--) {
       f.ghosts[i].life -= dt;
@@ -2583,6 +2891,12 @@
   // 麻痹：2 秒内无法行动，可被攻击但不打断计时以外的东西
   function paralyze(f, secs) {
     if (f.dead) return;
+    // 霸体技能（诸神三段冲刺）不吃控制：麻痹不生效，技能继续推进
+    if (f.skillState && f.skillState.noBreak) {
+      f.blockFlash = Math.max(f.blockFlash, .28);
+      floaters.push({ x: f.x, y: f.y - 150, t: 0, dur: .5, text: '霸体', color: '#b45309' });
+      return;
+    }
     f.stunT = Math.max(f.stunT, secs);
     f.blocking = false; f.parryT = 0;
     f.attack = null; f.buffer = 0; f.skillState = null;
@@ -2732,7 +3046,9 @@
       const guard = s.parries > 0 ? `格挡 ${s.blocks} · 弹反 ${s.parries}` : `格挡 ${s.blocks}`;
       // 非锁定武器模式中途会换武器：取本局打出伤害最多的那把作为「主用」
       const byList = Object.entries(s.by || {}).sort((a, b) => b[1] - a[1]);
-      const w = byList.length ? (WEAPONS.find(x => x.id === byList[0][0]) || f.weapon) : f.weapon;
+      // 战报按本局武器池取名：诸神模式里长枪要显示成「诸神·长枪」，不能回落成普通长枪
+      const pool = godMode() ? GODS_WEAPONS : WEAPONS;
+      const w = byList.length ? (pool.find(x => x.id === byList[0][0]) || f.weapon) : f.weapon;
       const wpTip = byList.length > 1 ? `本局换过 ${byList.length} 把武器，主用 ${w.name}` : `本局武器：${w.name}`;
       return `<div class="dc-row${mvp ? ' mvp' : ''}">` +
         `<span class="dc-name"><i style="--ec:${f.color}"></i><span class="dc-nm">${f.name}</span>` +
@@ -2794,9 +3110,16 @@
       } else if (target.parryT > 0) {
         // 弹反成功：免伤，攻击者硬直并被震退，自身获得反击增伤
         target.parryT = 0; target.blockCd = .55; target.parryBoostT = 2.2; target.blockFlash = .5;
-        attacker.hitstun = Math.max(attacker.hitstun, heavy ? .7 : .5);
-        attacker.attack = null; attacker.buffer = 0; attacker.skillState = null;
-        attacker.vx = -attacker.facing * 320; attacker.vy = -90; attacker.grounded = false;
+        // 霸体冲刺无视弹反的打断：这一下仍然免伤，但人不停、不后退，继续贯穿
+        const unstoppable = attacker.skillState && attacker.skillState.noBreak;
+        attacker.hitstun = Math.max(attacker.hitstun, unstoppable ? 0 : (heavy ? .7 : .5));
+        attacker.attack = null; attacker.buffer = 0;
+        if (!unstoppable) {
+          attacker.skillState = null;
+          attacker.vx = -attacker.facing * 320; attacker.vy = -90; attacker.grounded = false;
+        } else {
+          floaters.push({ x: attacker.x, y: attacker.y - 158, t: 0, dur: .6, text: '霸体 · 贯穿', color: '#b45309', big: true });
+        }
         hitstop = .14; shake = Math.max(shake, 14);
         rings.push({ x: hx, y: hy, t: 0, dur: .45, heavy: true });
         sparks(hx, hy, target.facing, 20, '#fef08a');
@@ -2852,13 +3175,14 @@
     // 记录受击相对朝向：+1 正面来拳（后仰），-1 背后偷袭（前扑）
     target.hitDir = Math.sign(attacker.x - target.x) * target.facing || 1;
     if (!burst) target.invuln = .1 + (streak - 1) * .035;
-    // 技能霸体：技能进行中吃伤害但不会一碰就散，韧性被削光才算破招
+    // 技能霸体：技能进行中吃伤害但不会一碰就散，韧性被削光才算破招。
+    // noBreak（诸神三段冲刺）是全程不可打断：不扣韧性、不吃硬直，伤害照常结算
     const armor = target.skillState;
-    if (armor) armor.poise -= dmg;
-    if (armor && armor.poise > 0) {
+    if (armor && !armor.noBreak) armor.poise -= dmg;
+    if (armor && (armor.noBreak || armor.poise > 0)) {
       // 顶着打：硬直与击退大幅削弱、不被浮空，技能照常推进
-      target.hitstun = Math.max(target.hitstun, (heavy ? .15 : .08) * resist);
-      target.vx += attacker.facing * knock * .26 * resist;
+      target.hitstun = Math.max(target.hitstun, armor.noBreak ? 0 : (heavy ? .15 : .08) * resist);
+      target.vx += attacker.facing * knock * (armor.noBreak ? .1 : .26) * resist;
       // 一段连续受击只提示一次，避免高频攻击刷满屏幕
       if (target.armorFlash <= .05) {
         floaters.push({ x: target.x, y: target.y - 150, t: 0, dur: .45, text: '霸体', color: '#64748b' });
@@ -3071,6 +3395,8 @@
       if (p.life <= 0) particles.splice(i, 1);
     }
     for (let i = rings.length - 1; i >= 0; i--) { rings[i].t += dt; if (rings[i].t >= rings[i].dur) rings.splice(i, 1); }
+    for (let i = slashes.length - 1; i >= 0; i--) { slashes[i].t += dt; if (slashes[i].t >= slashes[i].dur) slashes.splice(i, 1); }
+    for (let i = gouges.length - 1; i >= 0; i--) { gouges[i].t += dt; if (gouges[i].t >= gouges[i].dur) gouges.splice(i, 1); }
     for (let i = floaters.length - 1; i >= 0; i--) {
       const f = floaters[i]; f.t += dt; f.y -= dt * 46;
       if (f.t >= f.dur) floaters.splice(i, 1);
@@ -3199,7 +3525,7 @@
     // 残影画在本体下方，越旧越淡
     if (f.ghosts.length) {
       for (const g of f.ghosts) {
-        drawSilhouette(g.x, g.y, g.pose, g.faceX, f.color, .22 * (g.life / g.max), g.slide, f.sizeMul);
+        drawSilhouette(g.x, g.y, g.pose, g.faceX, g.tint || f.color, .22 * (g.life / g.max), g.slide, f.sizeMul);
       }
     }
     ctx.save();
@@ -4210,6 +4536,24 @@
         ctx.beginPath(); ctx.arc(13.1, -.8, .65, 0, Math.PI * 2); ctx.fill();
       }
     }
+    // 神铸武器：在刃尖 / 枪口的位置挂一段金色余晖，远远就能认出这不是普通兵器。
+    // 坐标是武器局部空间（握点为原点、+x 指向刃尖），所以每把武器只要给个长度
+    if (w.god) {
+      const tip = w.id === 'spear' ? 104 : w.id === 'sword' || w.id === 'axe' ? 62
+        : w.id === 'bow' ? 44 : w.id === 'gun' || w.id === 'plasma' ? 40
+        : w.id === 'saber' ? 62 : w.id === 'disc' ? 18 : 26;
+      const gg = localGrad('godTip' + tip, () => {
+        const q = ctx.createLinearGradient(tip - 34, 0, tip + 8, 0);
+        q.addColorStop(0, 'rgba(251,191,36,0)');
+        q.addColorStop(.55, 'rgba(251,191,36,.26)');
+        q.addColorStop(1, 'rgba(255,251,235,.5)');
+        return q;
+      });
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.strokeStyle = gg; ctx.lineWidth = 3.2; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(tip - 34, 0); ctx.lineTo(tip + 6, 0); ctx.stroke();
+      ctx.globalCompositeOperation = 'source-over';
+    }
     ctx.restore();
   }
 
@@ -4576,27 +4920,207 @@
       }
     }
   }
+  // ---------- 特效：通用工具 ----------
+  // 把任意颜色转成带指定透明度的 rgba：辉光贴图要从同一个色相往外淡出，
+  // 直接拿 '#fbbf24' 当渐变终点会在边缘留一圈黑边
+  function withAlpha(color, a) {
+    if (!color) return `rgba(255,255,255,${a})`;
+    if (color[0] === '#') {
+      let h = color.slice(1);
+      if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+      const n = parseInt(h, 16);
+      if (Number.isFinite(n)) return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`;
+    }
+    if (color.indexOf('rgba(') === 0) return color.replace(/[\d.]+\)$/, a + ')');
+    return color;
+  }
+  // 辉光精灵：径向渐变每帧重建太贵（一次爆破就有几十颗），按颜色烘一张 64×64 的图反复用
+  const glowSprites = new Map();
+  function glowSprite(color) {
+    let c = glowSprites.get(color);
+    if (!c) {
+      c = document.createElement('canvas'); c.width = c.height = 64;
+      const g = c.getContext('2d');
+      const rg = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+      rg.addColorStop(0, withAlpha(color, .95));
+      rg.addColorStop(.32, withAlpha(color, .46));
+      rg.addColorStop(.68, withAlpha(color, .14));
+      rg.addColorStop(1, withAlpha(color, 0));
+      g.fillStyle = rg; g.fillRect(0, 0, 64, 64);
+      glowSprites.set(color, c);
+    }
+    return c;
+  }
+
   function drawEffects() {
     for (const p of particles) {
       const a = clamp(p.life / p.max, 0, 1);
+      if (p.glow) {
+        // 一团柔光：命中瞬间的白核、撞边的爆点
+        const r = p.size * (1.4 - .4 * a);
+        ctx.globalAlpha = a * .92;
+        ctx.drawImage(glowSprite(p.color), p.x - r, p.y - r, r * 2, r * 2);
+        continue;
+      }
+      if (p.streak) {
+        // 速度线：沿运动方向拉出一条渐隐的短线，比圆点更像「被速度扯开」
+        const sp = Math.hypot(p.vx, p.vy) || 1;
+        const len = clamp(sp * .03, 8, 52);
+        ctx.globalAlpha = a * .95;
+        ctx.strokeStyle = p.color; ctx.lineWidth = p.size * .95; ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(p.x, p.y);
+        ctx.lineTo(p.x - (p.vx / sp) * len, p.y - (p.vy / sp) * len);
+        ctx.stroke();
+        continue;
+      }
       ctx.globalAlpha = a; ctx.fillStyle = p.color;
       ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2); ctx.fill();
     }
     ctx.globalAlpha = 1;
     for (const r of rings) {
       const t = r.t / r.dur, a = 1 - t;
-      ctx.strokeStyle = r.heavy ? `rgba(225,29,72,${a})` : `rgba(251,146,60,${a})`;
+      const rgb = r.rgb || (r.heavy ? '225,29,72' : '251,146,60');
+      const ringR = 8 + t * (r.radius || (r.heavy ? 62 : 42));
+      ctx.strokeStyle = `rgba(${rgb},${a})`;
       ctx.lineWidth = (r.heavy ? 7 : 5) * a + 1;
-      ctx.beginPath(); ctx.arc(r.x, r.y, 8 + t * (r.radius || (r.heavy ? 62 : 42)), 0, Math.PI * 2); ctx.stroke();
-      for (let i = 0; i < 6; i++) {
-        const ang = i / 6 * Math.PI * 2 + .3;
-        const r0 = 10 + t * 30, r1 = r0 + (10 + 18 * a);
+      ctx.beginPath(); ctx.arc(r.x, r.y, ringR, 0, Math.PI * 2); ctx.stroke();
+      const spokes = r.spokes || 6;
+      for (let i = 0; i < spokes; i++) {
+        const ang = i / spokes * Math.PI * 2 + .3;
+        // ringSpokes：辐条从环的外沿往外扎，做出冲击波的感觉；
+        // 默认的辐条聚在圆心附近，半径一大就会看起来像齿轮
+        const r0 = r.ringSpokes ? ringR : 10 + t * 30;
+        const r1 = r0 + (10 + 18 * a) * (r.ringSpokes ? 1.8 : 1);
         ctx.beginPath();
         ctx.moveTo(r.x + Math.cos(ang) * r0, r.y + Math.sin(ang) * r0);
         ctx.lineTo(r.x + Math.cos(ang) * r1, r.y + Math.sin(ang) * r1);
         ctx.stroke();
       }
     }
+  }
+
+  // 贯穿光刃：横向两头收尖的灼痕 + 白热芯 + 十字星芒。
+  // 背景接近纯白，整块白色会被背景吃掉，所以主体必须是饱和琥珀，白只留一条细芯。
+  // 尺寸随生命值放大，这里把画布缩放到「单位空间」再画，渐变就能缓存复用
+  function drawSlashes() {
+    const grad = () => localGrad('godSlash', () => {
+      const q = ctx.createLinearGradient(-1.7, 0, 1.2, 0);
+      q.addColorStop(0, 'rgba(180,83,9,0)');
+      q.addColorStop(.3, 'rgba(217,119,6,.72)');
+      q.addColorStop(.62, 'rgba(251,191,36,.94)');
+      q.addColorStop(.88, 'rgba(245,158,11,.5)');
+      q.addColorStop(1, 'rgba(253,230,138,0)');
+      return q;
+    });
+    for (const s of slashes) {
+      const k = s.t / s.dur, a = 1 - k;
+      const r = s.r * (.6 + k * .9);
+      const hh = .3 * (1 - k * .45);
+      ctx.save();
+      ctx.translate(s.x, s.y);
+      ctx.scale(s.dir * r, r);
+      ctx.globalAlpha = a;
+      // 外层灼痕：被枪尖犁开的空气
+      ctx.beginPath();
+      ctx.moveTo(-1.7, 0);
+      ctx.quadraticCurveTo(-.3, -hh, 1.15, 0);
+      ctx.quadraticCurveTo(-.3, hh, -1.7, 0);
+      ctx.fillStyle = grad();
+      ctx.fill();
+      // 白热芯：细到只有一条线，靠琥珀衬托才显得亮
+      ctx.strokeStyle = 'rgba(255,255,255,.95)';
+      ctx.lineWidth = .07; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(-1.3, 0); ctx.lineTo(.98, 0); ctx.stroke();
+      // 竖直星芒：给「贯穿」一个十字交叉
+      ctx.beginPath();
+      ctx.moveTo(0, -.95);
+      ctx.quadraticCurveTo(-.17, 0, 0, .95);
+      ctx.quadraticCurveTo(.17, 0, 0, -.95);
+      ctx.fillStyle = 'rgba(245,158,11,.5)';
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // 地面焦痕：一条被枪尖犁开的金色裂缝，附带两侧的余烬
+  function drawGouges() {
+    ctx.lineCap = 'round';
+    for (const g of gouges) {
+      const k = g.t / g.dur, a = 1 - k;
+      const w = (g.w || 3.6) * (1 - k * .45);
+      ctx.strokeStyle = `rgba(146,64,14,${.34 * a})`;
+      ctx.lineWidth = w * 3.2;
+      ctx.beginPath(); ctx.moveTo(g.x1, g.y); ctx.lineTo(g.x2, g.y); ctx.stroke();
+      ctx.strokeStyle = `rgba(251,191,36,${.72 * a})`;
+      ctx.lineWidth = w;
+      ctx.beginPath(); ctx.moveTo(g.x1, g.y); ctx.lineTo(g.x2, g.y); ctx.stroke();
+      ctx.strokeStyle = `rgba(255,251,235,${.6 * a})`;
+      ctx.lineWidth = Math.max(.8, w * .34);
+      ctx.beginPath(); ctx.moveTo(g.x1, g.y - .5); ctx.lineTo(g.x2, g.y - .5); ctx.stroke();
+    }
+  }
+
+  // 诸神冲刺的角色光环：脚下旋转的符文环 + 竖直光柱，画在角色之下
+  function drawGodAuras() {
+    for (const f of fighters) {
+      const s = f.skillState;
+      if (!s || s.id !== 'godRush') continue;
+      const t = s.t, fade = s.phase === 'end' ? clamp(s.endT / .36, 0, 1) : 1;
+      ctx.save();
+      ctx.translate(f.x, f.y - 4);
+      ctx.scale(1, .3);
+      ctx.strokeStyle = `rgba(251,191,36,${.8 * fade})`;
+      ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.arc(0, 0, 44 + Math.sin(t * 18) * 4, 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = `rgba(255,251,235,${.55 * fade})`;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath(); ctx.arc(0, 0, 60, t * 5, t * 5 + 3.9); ctx.stroke();
+      ctx.beginPath(); ctx.arc(0, 0, 60, t * 5 + Math.PI, t * 5 + Math.PI + 1.6); ctx.stroke();
+      ctx.restore();
+      // 竖直光柱：从脚底往上收窄，越靠上越淡
+      const g = ctx.createLinearGradient(f.x, f.y, f.x, f.y - 150);
+      g.addColorStop(0, `rgba(251,191,36,${.26 * fade})`);
+      g.addColorStop(.6, `rgba(251,191,36,${.09 * fade})`);
+      g.addColorStop(1, 'rgba(251,191,36,0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(f.x - 26, f.y - 150, 52, 150);
+    }
+  }
+
+  // 屏幕层的冲刺感：金色速度线 + 边缘暗角（只在有人放三段突刺时出现）
+  function drawGodOverlay() {
+    let k = 0;
+    for (const f of fighters) {
+      const s = f.skillState;
+      if (!s || s.id !== 'godRush') continue;
+      k = Math.max(k, s.phase === 'end' ? clamp(s.endT / .36, 0, 1) : 1);
+    }
+    if (k <= 0) return;
+    const t = performance.now() / 1000;
+    ctx.save();
+    ctx.lineCap = 'round';
+    // 速度线只贴着画面上下边缘走：中间区域留给角色，不乱画横线
+    for (let i = 0; i < 26; i++) {
+      const r1 = frac(i * 3.71), r2 = frac(i * 7.13);
+      const top = i % 2 === 0;
+      const y = top ? 6 + r1 * H * .17 : H - 8 - r1 * H * .17;
+      const len = 46 + r2 * 104;
+      const x = ((t * (1200 + r2 * 900) + r1 * 2400) % (W + 380)) - 190;
+      const a = k * (.07 + r2 * .11);
+      ctx.strokeStyle = `rgba(251,191,36,${a})`;
+      ctx.lineWidth = 1 + r2 * 1.6;
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x - len, y); ctx.stroke();
+      // 尾端补一小段更淡的，做出速度拖尾的锥度
+      ctx.strokeStyle = `rgba(253,230,138,${a * .45})`;
+      ctx.lineWidth = .8 + r2;
+      ctx.beginPath(); ctx.moveTo(x - len, y); ctx.lineTo(x - len - len * .45, y); ctx.stroke();
+    }
+    const g = ctx.createRadialGradient(W / 2, H / 2, H * .34, W / 2, H / 2, H * .92);
+    g.addColorStop(0, 'rgba(180,83,9,0)');
+    g.addColorStop(1, `rgba(120,53,15,${.26 * k})`);
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    ctx.restore();
   }
   function drawProjectiles() {
     for (const p of projectiles) {
@@ -4888,7 +5412,7 @@
       roundRect(gx, sy, bw, 54, 10, active ? '#1e293b' : 'rgba(255,255,255,.82)', active ? '#1e293b' : '#cbd5e1');
       ctx.textAlign = 'center';
       ctx.font = '800 13px system-ui, sans-serif';
-      ctx.fillStyle = active ? '#fff' : '#475569';
+      ctx.fillStyle = active ? '#fff' : (w.god ? '#92400e' : '#475569');
       ctx.fillText(`${fixed ? '' : `${i + 1}  `}${w.name}`, gx + bw / 2, sy + 19);
       ctx.font = '500 10px system-ui, sans-serif';
       ctx.fillStyle = '#94a3b8';
@@ -5003,12 +5527,17 @@
     ctx.save();
     if (shake > .2) ctx.translate(rand(-shake, shake) * .55, rand(-shake, shake) * .35);
     applyCamera();
+    // 贴地焦痕与诸神光环压在角色之下：人跑过去是踩在裂缝上，而不是被光盖住
+    drawGouges();
+    drawGodAuras();
     drawProjectiles();
     // 按脚底 y 排序：站在平台上的画在后面，地面上的画在前面，遮挡关系才自然
     const drawList = fighters.slice().sort((a, b) => a.y - b.y);
     for (const f of drawList) drawFighter(f);
     for (const f of fighters) if (f.isDummy) drawDummyBoard(f);
     for (const f of fighters) if (!f.isPlayer) drawOverheadHp(f);
+    // 贯穿月牙压在角色之上：命中瞬间的白色月牙要能盖住被打的人，才看得出「戳穿了」
+    drawSlashes();
     drawEffects();
     drawFloaters();
     // 局末才在角色上方显示累计得分（战斗中不显示）
@@ -5018,6 +5547,7 @@
       if (enemies[0]) drawRoundScoreTag(enemies[0], enemyWins);
     }
     ctx.restore();
+    drawGodOverlay();
     drawHUD();
 
     clearPressed();
@@ -5056,6 +5586,19 @@
     }
   }
 
+  // 诸神模式：只有长枪换成「诸神·长枪」标签，其余武器保持原名
+  function applyGodLabels() {
+    const on = godMode();
+    document.querySelectorAll('#playerPicks .pick').forEach(el => {
+      const i = Number(el.dataset.idx);
+      const node = el.lastChild;
+      if (!node || node.nodeType !== 3) return;
+      if (i < 0) { node.nodeValue = '随机武器'; return; }
+      const w = WEAPONS[i];
+      if (w) node.nodeValue = on && w.id === 'spear' ? GODS_SPEAR_NAME : w.name;
+    });
+  }
+
   // 选择模式：混合直接进准备页，普通进武器配置页
   function chooseMode(mode) {
     if (!MODES[mode]) return;
@@ -5063,17 +5606,22 @@
     gameMode = mode;
     renderMapPicks();
     renderRosterConfig();
+    applyGodLabels();
     const m = MODES[mode];
     // BOSS 战是一对一：配置页收起 4 人阵容，换成首领说明卡
     const cfg = document.getElementById('configScreen');
     cfg.classList.toggle('boss-mode', !!m.boss);
     document.getElementById('configTag').textContent = m.boss
       ? 'BOSS 战 · 选一把武器，单挑双持首领'
+      : m.gods
+      ? '诸神模式 · 选一把武器，双方血量翻倍'
       : '普通对战 · 每名角色单独选武器';
     document.getElementById('allyHead').textContent = m.boss ? '我方 · 玩家' : '我方 · 玩家与队友';
     document.getElementById('enemyHead').textContent = m.boss ? '敌方 · 首领' : '敌方';
     document.getElementById('configHint').textContent = m.boss
       ? '一场定胜负：击破首领或自己倒下即结束，再来一次从零开始 · 首领每局随机一组双持武器'
+      : m.gods
+      ? '诸神模式：双方血量 ×1.9，只有长枪化为神器「诸神·长枪」（伤害 / 攻速 / 技能冷却全面提升），其余武器保持普通形态 · 长枪保留突进穿刺 / 连环戳刺两招随机抽取：突进穿刺化为三段贯穿冲刺，连环戳刺化为八连刺、末击击退并僵直 1.5 秒'
       : '每侧 4 个位置：我方第 1 位可放玩家，其余放 AI 或留空 · 把玩家换成 AI 即为观战，纯 AI 对打 · 每位 AI 可单独选武器';
     document.getElementById('modeTitle').innerHTML = m.title.slice(0, 2) + '<em>' + m.title.slice(2) + '</em>';
     document.getElementById('modeDesc').textContent = m.desc;
@@ -5129,7 +5677,7 @@
     if (!enemySlots.some(k => k === 'ai')) enemySlots[0] = 'ai';
 
     const chips = (who, i, chosen) => WEAPONS.map((w, k) =>
-      `<button class="pick mini${chosen === k ? ' sel' : ''}" data-who="${who}" data-enemy="${i}" data-idx="${k}" title="${w.name}"><svg class="wico"><use href="#w-${w.id}"/></svg></button>`
+      `<button class="pick mini${chosen === k ? ' sel' : ''}" data-who="${who}" data-enemy="${i}" data-idx="${k}" title="${godMode() && w.id === 'spear' ? GODS_SPEAR_NAME : w.name}"><svg class="wico"><use href="#w-${w.id}"/></svg></button>`
     ).join('') +
       `<button class="pick mini random${chosen === RANDOM_PICK ? ' sel' : ''}" data-who="${who}" data-enemy="${i}" data-idx="-1" title="随机武器（每局重抽）"><svg class="wico"><use href="#w-random"/></svg></button>`;
 
