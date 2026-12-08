@@ -634,7 +634,7 @@
       strike: { lean: 16, fa: 96, fb: 10, ba: 88, bb: 14, fl: -14, fk: 12, bl: 20, bk: 12 },
     },
     {
-      id: 'plasma', name: '等离子炮', tag: '爆破', damage: 21, range: 660, speed: .66, type: 'projectile', knock: 360, color: '#dc2626',
+      id: 'plasma', name: '等离子炮', tag: '爆破', damage: 19, range: 660, speed: .78, type: 'projectile', knock: 240, color: '#dc2626',
       skill: { name: '等离子连发', cd: 11, desc: '连续三发能量弹' },
       projSpeed: 730, projGravity: 0,
       wind: { lean: -9, fa: 56, fb: 16, ba: 44, bb: 24, fl: 14, fk: 12, bl: -10, bk: 8 },
@@ -919,6 +919,8 @@
       this.hitStreak = 0; this.hitStreakT = 0;
       this.comboStep = 0; this.comboTimer = 0;
       this.slideT = 0; this.slideCd = 0;
+      this.slideHits = [];   // 本次滑铲已铲飞过的人：一次滑铲每人只吃一下
+      this.juggleT = 0;      // 被铲飞后的滞空时间：这段时间里既不能动，下落也明显变慢
       this.hazT = 0;   // 机关触发节流（岩浆跳伤害 / 电地板放电 / 弹跳板）
       // 格挡 / 弹反：按住防御，按下瞬间有弹反窗口
       this.blocking = false; this.parryT = 0; this.blockCd = 0;
@@ -1259,7 +1261,7 @@
     f.comboStep = step; f.comboTimer = .95;
     f.atkCooldown = dur + .05;
     // AI 用等离子炮时多留一点喘息：范围爆炸的压制力本来就高，连发会让对手没有反击窗口
-    if (w.id === 'plasma' && !f.isPlayer) f.atkCooldown += .4;
+    if (w.id === 'plasma' && !f.isPlayer) f.atkCooldown += .3;
     f.state = 'attack';
     f.stats.swings++;
     SFX.swing(w.type);
@@ -1611,7 +1613,7 @@
       f.vy = -545; f.grounded = false; SFX.jump(); dust(f.x, f.y, 8, '#94a3b8');
     }
     if ((consume('s') || consume('arrowdown')) && f.grounded && f.slideCd <= 0 && !f.attack && f.hitstun <= 0) {
-      f.slideT = .5; f.slideCd = 1.3; f.vx = f.facing * 940;
+      f.slideT = .5; f.slideCd = 1.3; f.vx = f.facing * 940; f.slideHits = [];
       f.pose = slidePose(); // 立刻摆出头朝后的姿态，不留过渡帧
       SFX.slide(); dust(f.x, f.y, 14, '#cbd5e1');
     }
@@ -1879,7 +1881,7 @@
             f.blockCd = .5;
           }
         } else if (evade === 'jump' && f.grounded) { f.vy = -540; f.grounded = false; }
-        else if (f.grounded) { f.slideT = .52; f.vx = f.facing * 880; f.pose = slidePose(); SFX.slide(); }
+        else if (f.grounded) { f.slideT = .52; f.slideHits = []; f.vx = f.facing * 880; f.pose = slidePose(); SFX.slide(); }
         f.aiReactCd = rand(.85, 1.5);
         f.aiMode = 'wait';
       }
@@ -1953,8 +1955,24 @@
       const land = f.x + f.facing * 240;
       const risky = hazardAt(land);
       if (!risky) {
-        f.slideT = .55; f.vx = f.facing * 820; f.pose = slidePose(); f.aiMode = 'wait'; SFX.slide();
+        f.slideT = .55; f.slideHits = []; f.vx = f.facing * 820; f.pose = slidePose(); f.aiMode = 'wait'; SFX.slide();
       } else f.aiMode = 'wait';
+    }
+    // 远程 AI 的反贴脸：被近战贴住时主动滑铲把对方铲上天，
+    // 借着滞空窗口拉开距离、回头再补枪。和玩家用的是同一套机制与数值
+    if (f.weapon.type === 'projectile' && f.grounded && f.slideCd <= 0 && f.slideT <= 0 &&
+        !f.attack && !f.skillState && f.hitstun <= 0 && f.stunT <= 0 && f.aiFleeT <= 0 &&
+        target.slideT <= 0 && d > 26 && d < 132 && Math.abs(f.y - target.y) < 58 &&
+        !hazardAt(f.x + Math.sign(dx) * 120) && !hazardAt(f.x + Math.sign(dx) * 220) &&
+        Math.random() < dt * 6) {
+      f.facing = Math.sign(dx) || f.facing;
+      f.slideT = .5; f.slideCd = 1.6; f.slideHits = [];
+      f.vx = f.facing * 900;
+      f.pose = slidePose();
+      f.aiMode = 'wait';
+      // 铲飞之后立刻进入压制窗口：滞空的那 0.8 秒正好用来补枪
+      f.aiPressT = Math.max(f.aiPressT, 1.1);
+      SFX.slide(); dust(f.x, f.y, 12, '#cbd5e1');
     }
     if (f.aiMode === 'attack' && !f.skillState && f.hitstun <= 0 && f.aiFleeT <= 0 && !lungeBad) {
       const reach = f.weapon.type === 'projectile' ? 680 : weaponStats(f).range * .94;
@@ -2053,7 +2071,7 @@
     const nx = clamp(toL < toR ? z.x - 52 : z.x + z.w + 52, 70, WORLD_W - 70);
     f.x = nx; f.y = GROUND; f.vy = 0; f.vx = 0; f.grounded = true;
     f.invuln = Math.max(f.invuln, 1.2);
-    f.attack = null; f.buffer = 0; f.skillState = null; f.slideT = 0; f.hazT = 0;
+    f.attack = null; f.buffer = 0; f.skillState = null; f.slideT = 0; f.hazT = 0; f.juggleT = 0;
     hazardDamage(f, 14, '#0ea5e9', 128);
     rings.push({ x: nx, y: GROUND - 58, t: 0, dur: .35, heavy: true });
     sparks(nx, GROUND - 58, 1, 12, '#94a3b8');
@@ -2202,6 +2220,42 @@
         f.vx *= Math.exp(-dt * 2.5);
         f.slideDust = (f.slideDust || 0) - dt;
         if (f.slideDust <= 0) { f.slideDust = .045; dust(f.x, f.y, 2, '#cbd5e1'); }
+        // 远程加强：远程武器滑铲时铲到人，会把对方挑上天。
+        // 伤害很低，重点是打断对面节奏、把贴上来的近战重新推回射程外——
+        // 远程最怕被人贴脸，滑铲给了它一个「拉开距离」的主动手段。
+        // 近战武器的滑铲维持原样：纯位移和闪避，不带伤害
+        if (f.weapon.type === 'projectile') {
+          for (const t of foes(f)) {
+            if (t.slideT > 0 || f.slideHits.indexOf(t) >= 0) continue;
+            const pad = (t.sizeMul - 1) * 34;
+            const forward = (t.x - f.x) * f.facing;
+            if (forward < -18 - pad || forward > 54 + pad) continue;
+            if (Math.abs(f.y - t.y) > 78 + pad) continue;
+            f.slideHits.push(t);
+            // 举盾正面挡下的不算铲中：只有真正吃到伤害才会浮空
+            const front = Math.sign(f.x - t.x) === t.facing;
+            const guarded = (t.blocking || t.saberGuardT > 0) && (front || t.saberGuardT > 0);
+            const hp0 = t.hp;
+            dealHit(f, t, (6 + f.weapon.damage * .3) * f.dmgMult, 200, false, t.x, t.y - 42);
+            // dealHit 走常规击退分支时会把 grounded 置 false；霸体 / 格挡分支不会，
+            // 用这个差异判断这一下到底有没有铲实
+            if (!guarded && !t.skillState && !t.dead && t.hp < hp0 && !t.grounded) {
+              // 挑到「刚好还在平射弹道里」的高度（约 60px），然后在空中挂住 0.85 秒：
+              // 太高就打不中，太短就没有输出窗口。滞空期间硬直同步拉满，
+              // 敌人在落地前完全无法操作，远程可以安心补一到两发
+              t.vy = Math.min(t.vy, -290 * (t.knockMult || 1));
+              t.vx = f.facing * 300 * (t.knockMult || 1);
+              t.juggleT = Math.max(t.juggleT, .85);
+              t.hitstun = Math.max(t.hitstun, .82);
+              dust(t.x, t.y, 10, '#cbd5e1');
+              rings.push({ x: t.x, y: t.y - 26, t: 0, dur: .34, heavy: true });
+              sparks(t.x, t.y - 40, f.facing, 12, '#fbbf24');
+              floaters.push({ x: t.x, y: t.y - 126, t: 0, dur: .8, text: '铲飞!', color: '#0e7490', big: true });
+              hitstop = Math.max(hitstop, .06);
+              shake = Math.max(shake, 9);
+            }
+          }
+        }
       }
       // 消费缓存输入：攻击冷却结束或前一段攻击收招时立即衔接
       if (f.buffer > 0 && !f.attack && f.atkCooldown <= 0 && f.hitstun <= 0 && f.stunT <= 0 && f.slideT <= 0) {
@@ -2230,7 +2284,14 @@
     f.wasGrounded = f.grounded;
     // 强风（竹林）：直接位移，不会被起步/刹车的速度插值抵消；双方同等受影响
     if (zoneType === 'wind' && !f.dead) f.x += windDir * 70 * dt;
-    f.vy += 1520 * dt;
+    // 铲飞滞空：被挑到半空的人下坠明显变慢，在空中悬出一个小窗口，
+    // 远程武器正好利用这段时间补枪——这就是「铲飞后的输出时间」
+    let grav = 1520;
+    if (f.juggleT > 0) {
+      f.juggleT -= dt;
+      grav *= .45;
+    }
+    f.vy += grav * dt;
     const y0 = f.y;
     f.x += f.vx * dt; f.y += f.vy * dt;
     if (f.x < 54) { f.x = 54; f.vx = 0; }
@@ -2253,7 +2314,7 @@
         shake = Math.max(shake, Math.min(6, f.vy / 130));
         SFX.land(f.vy / 900);
       }
-      f.y = landY; f.vy = 0; f.grounded = true;
+      f.y = landY; f.vy = 0; f.grounded = true; f.juggleT = 0;
     } else f.grounded = false;
     // 机关：岩浆 / 冰面 / 电地板 / 缺口 / 弹跳板
     applyTerrain(f, dt);
@@ -2459,15 +2520,17 @@
       if (d > R + 26) continue;
       // 距爆心 36px 内满伤，边缘衰减到 45%
       const falloff = clamp(1 - Math.max(0, d - 36) / (R + 26 - 36) * .55, .45, 1);
-      // 滑铲中的目标只吃一半爆炸伤害与击退：玩家和 AI 都因此有一个真正的躲避手段
+      // 滑铲中的目标大幅减免爆炸伤害与击退：这是近战面对炮火时唯一的答案，
+      // 减免给足（65%），否则远程一炮就能把人推回原地，永远进不来
       const grazed = t.slideT > 0;
-      const k = p.knock * (0.7 + .3 * falloff) * (grazed ? .5 : 1);
-      dealHit(p.owner, t, p.dmg * falloff * (grazed ? .5 : 1), k, true, p.x, p.y, true);
+      const k = p.knock * (0.7 + .3 * falloff) * (grazed ? .45 : 1);
+      dealHit(p.owner, t, p.dmg * falloff * (grazed ? .35 : 1), k, true, p.x, p.y, true);
       if (!t.dead) {
-        // 覆盖 dealHit 按攻击者朝向的击退，改为从爆心向外推
+        // 覆盖 dealHit 按攻击者朝向的击退，改为从爆心向外推。
+        // 浮空压得比较低：爆炸的作用是掉血和打断，不该顺带把人送出一整个身位
         const dir = Math.sign(t.x - p.x) || p.owner.facing;
         t.vx = dir * k * 0.9;
-        t.vy = Math.min(t.vy, grazed ? -90 : -210);
+        t.vy = Math.min(t.vy, grazed ? -70 : -140);
       }
     }
   }
@@ -2917,8 +2980,13 @@
             life: .3, max: .3, color: Math.random() < .5 ? '#ef4444' : '#fda4af', size: rand(1.6, 3.4), g: 0,
           });
         }
-        const pt = foes(p.owner).find(t => Math.abs(p.x - t.x) < 46 * t.sizeMul &&
-          p.y > t.y - 116 * t.sizeMul && p.y < t.y + 6);
+        // 滑铲的人整个躺平，能量弹从他身上飞过去——这是近战贴脸的主要手段，
+        // 弹体不再直接炸中，只剩落点爆炸的少量溅射（见 explodePlasma 的 grazed 减免）。
+        // 另外被铲飞挂住的人判定框向下放宽一点：他悬在头顶上方，
+        // 平射的弹道本来会从他脚下穿过去，放宽后才真正「打得到」
+        const pt = foes(p.owner).find(t => t.slideT <= 0 &&
+          Math.abs(p.x - t.x) < 46 * t.sizeMul &&
+          p.y > t.y - 116 * t.sizeMul && p.y < t.y + (t.juggleT > 0 ? 34 : 6));
         const hitTarget = !!pt;
         const out = p.x < 24 || p.x > WORLD_W - 24 || p.y > GROUND - 4;
         if (hitTarget) {
@@ -2966,7 +3034,7 @@
         // 逐个对手判定：飞盘/箭矢命中第一个就消失，飞盘按去程/回程各自只算一次
         for (const t of foes(p.owner)) {
           if (Math.abs(p.x - t.x) >= 44 * t.sizeMul ||
-              p.y <= t.y - 110 * t.sizeMul || p.y >= t.y + 8) continue;
+              p.y <= t.y - 110 * t.sizeMul || p.y >= t.y + (t.juggleT > 0 ? 38 : 8)) continue;
           let canHit = true;
           if (p.disc) {
             if (p.type === 'discSkill') {
