@@ -1242,7 +1242,7 @@
     // 神铸武器已在 configuredWeapon 里发到手上，这里再把 AI 的神经反射调快一档
     if (godMode()) {
       for (const f of fighters) {
-        f.maxHp = Math.round(f.maxHp * 1.9); f.hp = f.maxHp;
+        f.maxHp = Math.round(f.maxHp * 3); f.hp = f.maxHp;
         f.godAI = !f.isPlayer && !f.isDummy;
         if (f.godAI) {
           f.aiReactCd = .12; f.aiParryWin = .2; f.aiThink = .05;
@@ -5621,7 +5621,7 @@
     document.getElementById('configHint').textContent = m.boss
       ? '一场定胜负：击破首领或自己倒下即结束，再来一次从零开始 · 首领每局随机一组双持武器'
       : m.gods
-      ? '诸神模式：双方血量 ×1.9，只有长枪化为神器「诸神·长枪」（伤害 / 攻速 / 技能冷却全面提升），其余武器保持普通形态 · 长枪保留突进穿刺 / 连环戳刺两招随机抽取：突进穿刺化为三段贯穿冲刺，连环戳刺化为八连刺、末击击退并僵直 1.5 秒'
+      ? '诸神模式：双方血量 ×3，只有长枪化为神器「诸神·长枪」（伤害 / 攻速 / 技能冷却全面提升），其余武器保持普通形态 · 长枪保留突进穿刺 / 连环戳刺两招随机抽取：突进穿刺化为三段贯穿冲刺，连环戳刺化为八连刺、末击击退并僵直 1.5 秒'
       : '每侧 4 个位置：我方第 1 位可放玩家，其余放 AI 或留空 · 把玩家换成 AI 即为观战，纯 AI 对打 · 每位 AI 可单独选武器';
     document.getElementById('modeTitle').innerHTML = m.title.slice(0, 2) + '<em>' + m.title.slice(2) + '</em>';
     document.getElementById('modeDesc').textContent = m.desc;
