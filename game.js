@@ -6276,8 +6276,8 @@
     if (!w) return '#w-random';
     return on && w.god ? `#w-${w.id}-god` : `#w-${w.id}`;
   }
-  // 玩家武器列表的展示顺序：诸神模式把每件神器和它的普通形态两两相邻排在最前，
-  // 其余武器按原顺序跟在后面；data-idx 始终是武器池里的真实下标。
+  // 玩家武器列表的展示顺序：诸神模式先排三件神器、再排它们的原版，最后是其余武器；
+  // data-idx 始终是武器池里的真实下标。
   function playerPickList() {
     const pool = weaponPool();
     const list = pool.map((w, i) => ({ w, i }));
@@ -6288,10 +6288,9 @@
       else if (GODS_WEAPON_IDS.indexOf(e.w.id) >= 0) plainOf[e.w.id] = e;
     }
     const head = [];
-    for (const id of GODS_WEAPON_IDS) {
-      if (godOf[id]) head.push(godOf[id]);
-      if (plainOf[id]) head.push(plainOf[id]);
-    }
+    // 三件神器占第一行、它们的原版占第二行（三列布局刚好一行三张），后面才是其余武器
+    for (const id of GODS_WEAPON_IDS) if (godOf[id]) head.push(godOf[id]);
+    for (const id of GODS_WEAPON_IDS) if (plainOf[id]) head.push(plainOf[id]);
     const used = new Set(head.map(e => e.i));
     return head.concat(list.filter(e => !used.has(e.i)));
   }
@@ -6321,6 +6320,7 @@
     // BOSS 战是一对一：配置页收起 4 人阵容，换成首领说明卡
     const cfg = document.getElementById('configScreen');
     cfg.classList.toggle('boss-mode', !!m.boss);
+    cfg.classList.toggle('gods-mode', !!m.gods);
     document.getElementById('configTag').textContent = m.boss
       ? 'BOSS 战 · 选一把武器，单挑双持首领'
       : m.gods
@@ -6331,7 +6331,7 @@
     document.getElementById('configHint').textContent = m.boss
       ? '一场定胜负：击破首领或自己倒下即结束，再来一次从零开始 · 首领每局随机一组双持武器'
       : m.gods
-      ? '诸神模式：神器与原版都能选 —— 带 ✦ 金卡的是神器（长枪：三段贯穿冲刺 / 八连刺末击僵直 1.5 秒 · 枪械：每 5 发穿甲弹，技能七穿甲 + 榴弹并起手震退 · 双光剑：弹反 80%，神罚麻痹 2.5 秒，投掷命中麻痹 1 秒）；同一把武器不带 ✦ 的卡是原版，招式与普通模式完全一致；其余六种武器同样只有原版形态'
+      ? '诸神模式：金色卡面的是神器，同一把白色卡面的是原版（招式与普通模式一致）· 其余六种武器同样只有原版形态'
       : '每侧 4 个位置：我方第 1 位可放玩家，其余放 AI 或留空 · 把玩家换成 AI 即为观战，纯 AI 对打 · 每位 AI 可单独选武器';
     document.getElementById('modeTitle').innerHTML = m.title.slice(0, 2) + '<em>' + m.title.slice(2) + '</em>';
     document.getElementById('modeDesc').textContent = m.desc;

@@ -314,6 +314,46 @@
   .config-col:not(.open) .pick.sel { padding: 11px 14px; }
   .config-col:not(.open) .pick.sel::after { content: '▾'; margin-left: auto; font-size: 12px; color: #94a3b8; }
 
+  /* ---------- 配置页：内容区自己滚，底部动作条常驻 ---------- */
+  /* 之前整页靠 overlay 一起滚，12 把武器时「开始游戏」被推到一屏之外，看起来像页面被切掉了 */
+  #configScreen { justify-content: flex-start; gap: 0; padding: 0; overflow: hidden; }
+  /* 配置页标题收一档：12 张武器卡已经占地方，标题不用撑满整行 */
+  #configScreen h2 { font-size: clamp(26px, 3.4vw, 36px); padding-bottom: 8px; }
+  #configScreen .cfg-scroll {
+    flex: 1 1 auto; min-height: 0; width: 100%;
+    display: flex; flex-direction: column; align-items: center; gap: 8px;
+    padding: clamp(10px, 2.2vw, 22px) clamp(14px, 3vw, 34px) 4px;
+    overflow-y: auto; overscroll-behavior: contain;
+    /* 内容比舞台高时（小窗口 / 横屏）明确露出滚动条，避免看起来像被裁掉 */
+    scrollbar-width: thin; scrollbar-color: rgba(148, 163, 184, .62) transparent;
+    scrollbar-gutter: stable;
+  }
+  #configScreen .config-col { padding: 14px 16px 15px; }
+  #configScreen .foe-list { gap: 5px; }
+  #configScreen .hint { font-size: 10.5px; line-height: 1.5; }
+  #configScreen .cfg-scroll::-webkit-scrollbar { width: 8px; }
+  #configScreen .cfg-scroll::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, .4); border-radius: 4px; }
+  #configScreen .cfg-actions {
+    position: relative; z-index: 2; flex: none; width: 100%;
+    display: flex; flex-direction: column; align-items: center; gap: 6px;
+    padding: 8px 16px calc(10px + env(safe-area-inset-bottom));
+    background: linear-gradient(180deg, rgba(241, 245, 251, 0), #eef3fa 46%);
+  }
+  #configScreen .cfg-actions #configStartBtn { margin: 0; }
+  /* 地图挪进右侧空列：右列比左列矮一大截，放进来正好把两列拉平，页面也少一整块高度 */
+  #configScreen .config-col .map-block {
+    width: 100%; margin: 10px 0 0; padding: 8px 11px 9px;
+    background: #fbfdff; border-color: #e6ecf5; box-shadow: none;
+  }
+  #configScreen .config-col .map-block .map-head { margin-bottom: 7px; }
+  /* 诸神模式 12 张卡：按可用宽度自动排 2~3 列（窄屏/横屏自动退回两列，文字不会被压裁） */
+  #configScreen.gods-mode #playerPicks { grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 6px; }
+  #configScreen.gods-mode #playerPicks .pick { padding: 7px 8px; font-size: 12px; overflow: hidden; }
+  #configScreen.gods-mode #playerPicks .pick b { display: none; }
+  #configScreen.gods-mode #playerPicks .pick .wico { flex: 0 0 17px; width: 17px; height: 17px; margin-right: 5px; }
+  /* 紧凑卡里金色底 + 金色图标已经足够区分神器，省掉 ✦ 给文字留出空间 */
+  #configScreen.gods-mode #playerPicks .pick.god::after { content: none; }
+
   /* ---------- 阵容位置 / 逐个角色武器 ---------- */
   .roster-sub {
     display: flex; align-items: center; gap: 6px;
@@ -800,6 +840,12 @@
     /* 配置页在横屏只有三百多高：操作说明和底部长提示收起，把空间留给阵容与地图 */
     #configScreen .touch-help,
     #configHint { display: none; }
+    /* 横屏高度太紧：标题与副标题让位，动作条改成一行，尽量把武器卡露出来 */
+    #configScreen h2, #configScreen .tag { display: none; }
+    #configScreen .cfg-scroll { padding: 8px 12px 2px; gap: 6px; }
+    #configScreen .cfg-actions { flex-direction: row; justify-content: center; gap: 10px; padding: 4px 12px calc(6px + env(safe-area-inset-bottom)); }
+    #configScreen .cfg-actions #configStartBtn { padding: 7px 24px; font-size: 12.5px; }
+    #configScreen .cfg-actions #configBackBtn { padding: 5px 12px; font-size: 10.5px; }
     .map-block { margin-top: 4px; }
     #configStartBtn, #startBtn { margin-top: 4px; padding: 9px 30px; font-size: 13px; }
     #configBackBtn, #backBtn { padding: 4px 14px; font-size: 11px; }
@@ -1025,6 +1071,7 @@
     </div>
 
     <div class="overlay hidden" id="configScreen">
+      <div class="cfg-scroll">
       <h2 id="configTitle">武器<em>配置</em></h2>
       <div class="tag" id="configTag">普通对战 · 每名角色单独选武器</div>
       <div class="config-grid">
@@ -1064,16 +1111,19 @@
             </div>
             <div class="bc-note">每局随机一组 · 一场定胜负，得分不跨局累积</div>
           </div>
+          <div class="map-block">
+            <div class="map-head"><span>战场地图</span><span class="map-note"></span></div>
+            <div class="map-picks"></div>
+            <div class="map-desc"></div>
+          </div>
         </div>
       </div>
-      <div class="map-block">
-        <div class="map-head"><span>战场地图</span><span class="map-note"></span></div>
-        <div class="map-picks"></div>
-        <div class="map-desc"></div>
-      </div>
       <div class="hint" id="configHint">每侧 4 个位置：我方第 1 位可放玩家，其余放 AI 或留空 · 把玩家换成 AI 即为观战，纯 AI 对打 · 每位 AI 可单独选武器</div>
-      <button id="configStartBtn">开始游戏</button>
-      <button class="back" id="configBackBtn">← 返回模式选择</button>
+      </div>
+      <div class="cfg-actions">
+        <button id="configStartBtn">开始游戏</button>
+        <button class="back" id="configBackBtn">← 返回模式选择</button>
+      </div>
     </div>
 
     <div class="overlay hidden" id="startScreen">
