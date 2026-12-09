@@ -288,6 +288,29 @@
   .pick.random.sel { border-style: solid; background: linear-gradient(180deg, #3a2f16, #221a0a); border-color: #7c5a12; box-shadow: 0 10px 22px -14px rgba(60, 40, 4, .9), inset 0 1px 0 rgba(255, 255, 255, .1); }
   .pick.sel b { color: #94a3b8; }
   .pick.random.sel .ptag { color: #fbbf24; }
+  /* 神器：卡面染金 + 左侧 ✦ 角标 + 图标外发光，和普通武器一眼分开 */
+  .pick.god {
+    color: #7c2d12; border-color: #efc473;
+    background: linear-gradient(180deg, #fffdf5, #fdf0cf);
+    box-shadow: inset 0 0 0 1px rgba(251, 191, 36, .22);
+  }
+  .pick.god:hover { border-color: #e0a83c; background: linear-gradient(180deg, #fffbeb, #fbe8b8); }
+  .pick.god b { color: #b45309; }
+  .pick.god .wico { filter: drop-shadow(0 0 3px rgba(251, 191, 36, .75)); overflow: visible; }
+  .pick.god::after {
+    content: '✦'; margin-left: auto; padding-left: 4px;
+    font-size: 10px; font-weight: 900; color: #d98a13;
+  }
+  .pick.mini.god::after { content: none; }
+  .pick.god.sel {
+    color: #fff7e6; border-color: #b45309;
+    background: linear-gradient(180deg, #4a3512, #2a1d07);
+    box-shadow: 0 10px 22px -14px rgba(96, 62, 4, .9), inset 0 1px 0 rgba(253, 230, 138, .22);
+  }
+  .pick.god.sel b { color: #fcd34d; }
+  .pick.god.sel::after { color: #fbbf24; }
+  .pick.mini.god { box-shadow: inset 0 0 0 1px rgba(245, 158, 11, .55); background: #fffdf3; }
+  .pick.mini.god.sel { box-shadow: inset 0 0 0 1px #fbbf24; background: #2a1d07; }
   .config-col:not(.open) .pick.sel { padding: 11px 14px; }
   .config-col:not(.open) .pick.sel::after { content: '▾'; margin-left: auto; font-size: 12px; color: #94a3b8; }
 
@@ -443,6 +466,7 @@
     font-size: 9.5px; font-weight: 800; letter-spacing: .2px;
   }
   .dc-wp .wico { flex: 0 0 13px; width: 13px; height: 13px; overflow: visible; }
+  .dc-wp .wico.god { filter: drop-shadow(0 0 2.5px rgba(245, 158, 11, .8)); }
   .dc-row.mvp .dc-wp { background: #fdf1d6; color: #7c4a09; }
   .dc-team {
     flex: 0 0 auto; padding: 1px 5px; border-radius: 5px;
@@ -511,15 +535,19 @@
   .touch-mode .wrap { width:100%; padding:6px 0; }
   .touch-mode .top { margin-bottom:6px; }
   .touch-mode .help { display:none; }
-  .touch-mode .stage {
-    width:min(100%, calc((100vh - 64px) * 16 / 9));
-    width:min(100%, calc((100svh - 64px) * 16 / 9));
-    margin:0 auto;
-  }
+  /* 竖屏时宽度才是限制因素：舞台直接占满宽度，高度按 16:9 自适应。
+     以前用 100svh 反推宽度，某些浏览器 svh 取值异常时舞台会被撑得比屏幕还宽，
+     画面和右侧按键就被裁掉了。高度约束只放在下面的横屏查询里。 */
+  .touch-mode .stage { width:100%; margin:0 auto; }
   .touch-controls { position:absolute; inset:0; z-index:20; display:none; pointer-events:none; --tc-scale:1; }
   .touch-controls.on { display:block; }
   .tc-btn {
-    position:absolute; left:var(--x,50%); top:var(--y,50%); transform:translate(-50%,-50%);
+    position:absolute;
+    /* 百分比定位在窄屏会把边缘按键推出画面：按按钮实际半径把中心夹在画面内 */
+    --tc-r: calc(var(--base-size, 58px) * var(--tc-scale, 1) * var(--tc-k, 1) / 2);
+    left: clamp(var(--tc-r), var(--x, 50%), calc(100% - var(--tc-r)));
+    top: clamp(var(--tc-r), var(--y, 50%), calc(100% - var(--tc-r)));
+    transform:translate(-50%,-50%);
     pointer-events:auto;
     /* 全局 button 的左右内边距会把最小宽度撑到 62px，按键就被压成椭圆：这里必须清零 */
     padding:0; min-width:0;
@@ -580,7 +608,11 @@
   }
   /* 虚拟摇杆：水平轴控制左右，位置同样可调 */
   .tc-joystick {
-    position:absolute; left:var(--x,17%); top:var(--y,83%); transform:translate(-50%,-50%);
+    position:absolute;
+    --tc-r: calc(44px * var(--tc-scale, 1) * var(--tc-k, 1));
+    left: clamp(var(--tc-r), var(--x, 17%), calc(100% - var(--tc-r)));
+    top: clamp(var(--tc-r), var(--y, 83%), calc(100% - var(--tc-r)));
+    transform:translate(-50%,-50%);
     width:calc(88px * var(--tc-scale) * var(--tc-k,1)); height:calc(88px * var(--tc-scale) * var(--tc-k,1));
     border-radius:50%; display:none; place-items:center; pointer-events:auto; touch-action:none;
     background:rgba(15,23,42,.38); border:1px solid rgba(255,255,255,.38);
@@ -669,11 +701,15 @@
   }
   .mode-picks button.selected { background:var(--ink); color:#fff; border-color:var(--ink); }
   .rotate-tip {
-    display:none; position:fixed; z-index:60; right:12px; top:max(8px, env(safe-area-inset-top));
-    max-width:64vw; padding:7px 12px; border-radius:10px;
+    display:none; position:fixed; z-index:70; right:12px; top:max(8px, env(safe-area-inset-top));
+    max-width:min(76vw, 320px); padding:7px 12px; border-radius:10px;
     background:rgba(15,23,42,.86); color:#fff; font-size:12px; font-weight:700;
-    letter-spacing:.5px; pointer-events:none; box-shadow:0 8px 20px rgba(15,23,42,.25);
+    letter-spacing:.5px; box-shadow:0 8px 20px rgba(15,23,42,.25);
+    /* 可点击：点它进全屏并尝试锁横屏，绕开手机系统的方向锁 */
+    pointer-events:auto; cursor:pointer;
+    -webkit-tap-highlight-color:transparent; user-select:none; -webkit-user-select:none;
   }
+  .rotate-tip:active { background:rgba(224,69,60,.92); transform:scale(.97); }
   .touch-help {
     display:none; width:min(520px,96%); padding:14px 18px; border-radius:14px;
     background:rgba(255,255,255,.78); border:1px solid var(--line);
@@ -682,11 +718,98 @@
   .touch-help b { color:var(--ink); }
   .touch-mode .keys { display:none; }
   .touch-mode .touch-help { display:block; }
-  @media (orientation: portrait) and (pointer: coarse) {
+  /* 竖屏并不是「坏了」，而是舞台只有 16:9 那么高：菜单塞在里面一屏只看得见一张卡，
+     页面下半截全是空的。竖屏时把菜单层提成整屏，卡片列表一次看全。 */
+  @media (orientation: portrait) and (max-width: 900px) {
+    .overlay {
+      position: fixed; inset: 0; z-index: 60;
+      padding: calc(16px + env(safe-area-inset-top)) 16px calc(22px + env(safe-area-inset-bottom));
+      gap: 12px;
+      overscroll-behavior: contain;
+    }
+    .overlay h2 { font-size: 28px; }
+    .modes { width: min(100%, 520px); }
+    /* 底部三颗按钮在窄屏会折到屏幕外：改成两列网格，横屏那颗独占一行 */
+    .menu-actions {
+      display: grid; grid-template-columns: 1fr 1fr;
+      gap: 8px; width: min(100%, 440px);
+    }
+    .menu-actions .back { padding: 9px 6px; }
+    .menu-actions #landscapeBtn { grid-column: 1 / -1; color: #b4342d; background: rgba(224, 69, 60, .07); }
+    .config-grid { width: min(100%, 520px); }
+    .keys { width: min(100%, 470px); }
+    /* 竖屏玩的时候舞台也居中，别贴着屏幕顶端留一大截空白 */
+    .wrap {
+      min-height: 100vh; min-height: 100dvh;
+      display: flex; flex-direction: column; justify-content: center;
+    }
+  }
+  /* 小屏竖屏（iPhone 这类 844 高）再压一档，保证四张卡 + 三颗按钮一屏放下 */
+  @media (orientation: portrait) and (max-width: 900px) and (max-height: 940px) {
+    .overlay {
+      gap: 9px;
+      padding-top: calc(10px + env(safe-area-inset-top));
+      padding-bottom: calc(12px + env(safe-area-inset-bottom));
+    }
+    .overlay h2 { font-size: 24px; padding-bottom: 8px; }
+    .overlay .tag { font-size: 9.5px; letter-spacing: 2px; }
+    .mode { padding: 11px 14px 10px; }
+    .mode .mt { font-size: 15.5px; }
+    .mode .md { margin-top: 6px; font-size: 12px; line-height: 1.5; }
+    .mode .mb { margin-top: 6px; }
+    .hint { font-size: 11px; }
+    .menu-actions .back { padding: 7px 6px; font-size: 11.5px; }
+  }
+  @media (orientation: portrait) {
     .rotate-tip.on { display:block; }
   }
   @media (max-width:520px) {
     .wrap { padding:8px 0 12px; }
+  }
+  /* ---------- 横屏：舞台按屏幕高度铺满，不再只占中间一条 ---------- */
+  /* 条件用 max-height 而不是 pointer：手机横过来系统浏览器栏一收，高度只剩三百出头 */
+  @media (orientation: landscape) and (max-height: 560px) {
+    html, body { height: 100%; }
+    body { min-height: 100vh; overflow: hidden; }
+    .wrap {
+      width: 100vw; height: 100vh;
+      height: 100svh; height: 100dvh;
+      margin: 0; padding: 0;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+    }
+    /* 顶部品牌栏和底部说明在横屏里只会白占高度，全部收起 */
+    .top, .help { display: none; }
+    .stage {
+      width: min(100vw, calc(100vh * 16 / 9));
+      width: min(100vw, calc(100dvh * 16 / 9));
+      border-radius: 0; box-shadow: none;
+    }
+    /* 选择器要和上面那条等重，否则会被竖屏的 .touch-mode .stage 盖回去 */
+    .touch-mode .stage {
+      width: min(100vw, calc(100vh * 16 / 9));
+      width: min(100vw, calc(100dvh * 16 / 9));
+      border-radius: 0; box-shadow: none;
+    }
+    /* 高度只有三百出头：菜单压紧，模式卡排成一行四张，卡片说明文字隐藏 */
+    .overlay { gap: 8px; padding: 10px 16px; }
+    .overlay h2 { font-size: 26px; padding-bottom: 8px; letter-spacing: 5px; }
+    .overlay h2::after { width: 32px; height: 2px; }
+    .overlay .tag { margin: 0; font-size: 9.5px; letter-spacing: 1.6px; }
+    .modes { grid-template-columns: repeat(4, minmax(0, 1fr)); width: min(100%, 820px); gap: 8px; }
+    .config-grid { width: min(100%, 800px); gap: 8px; }
+    /* 配置页在横屏只有三百多高：操作说明和底部长提示收起，把空间留给阵容与地图 */
+    #configScreen .touch-help,
+    #configHint { display: none; }
+    .map-block { margin-top: 4px; }
+    #configStartBtn, #startBtn { margin-top: 4px; padding: 9px 30px; font-size: 13px; }
+    #configBackBtn, #backBtn { padding: 4px 14px; font-size: 11px; }
+    .mode { padding: 9px 10px 8px; border-radius: 12px; }
+    .mode .mt { font-size: 12.5px; gap: 6px; letter-spacing: .5px; }
+    .mode .mt i { flex: 0 0 24px; width: 24px; height: 24px; font-size: 13px; border-radius: 7px; }
+    .mode .md { display: none; }
+    .mode .mb { margin-top: 5px; font-size: 8.5px; padding: 2px 6px; letter-spacing: .2px; }
+    .keys { grid-template-columns: 1fr; gap: 3px; padding: 10px 16px; }
+    .touch-mode .rotate-tip { display: none !important; }
   }
   @media (prefers-reduced-motion: reduce) {
     * { transition-duration: .01ms !important; }
@@ -694,7 +817,7 @@
 </style>
 </head>
 <body>
-<div class="rotate-tip" id="rotateTip">↻ 横屏游玩视野更佳</div>
+<div class="rotate-tip" id="rotateTip" role="button" tabindex="0">↻ 点此横屏全屏</div>
 <!-- 武器图标：按战斗画面 drawWeapon 的造型与配色绘制，玩家/敌人卡片共用 -->
 <svg width="0" height="0" style="position:absolute;overflow:hidden" aria-hidden="true" focusable="false">
   <defs>
@@ -703,6 +826,13 @@
     </linearGradient>
     <linearGradient id="w-axe-g" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#eaf1f9"/><stop offset=".5" stop-color="#aebecd"/><stop offset="1" stop-color="#7b8ea3"/>
+    </linearGradient>
+    <!-- 神器专用的鎏金渐变：浅金高光 → 主金 → 暗铜，小尺寸下也能看出「这是神铸的」 -->
+    <linearGradient id="w-god-g" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fffbeb"/><stop offset=".42" stop-color="#fbbf24"/><stop offset="1" stop-color="#b45309"/>
+    </linearGradient>
+    <linearGradient id="w-god-b" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#f59e0b"/><stop offset=".55" stop-color="#fde68a"/><stop offset="1" stop-color="#fffbeb"/>
     </linearGradient>
   </defs>
   <symbol id="w-fist" viewBox="0 0 24 24">
@@ -754,6 +884,45 @@
     <path d="M16.8 16.8 3.6 3.6" stroke="#22d3ee" stroke-width="2.6" stroke-linecap="round"/>
     <path d="M15.6 15.6 4.8 4.8" stroke="#ecfeff" stroke-width="1.1" stroke-linecap="round"/>
     <path d="M20.4 20.4 16.4 16.4" stroke="#1e293b" stroke-width="2.6" stroke-linecap="butt"/>
+  </symbol>
+  <!-- 神器图标：造型沿用普通版剪影，整体换鎏金 + 星芒，一眼区分「诸神·」 -->
+  <symbol id="w-spear-god" viewBox="0 0 24 24">
+    <!-- 金漆杆 + 亮芯 -->
+    <path d="M2 19 15 10" fill="none" stroke="#92400e" stroke-width="3.2" stroke-linecap="round"/>
+    <path d="M2 19 15 10" fill="none" stroke="#fbbf24" stroke-width="1.4" stroke-linecap="round"/>
+    <!-- 鎏金护环 -->
+    <rect x="12.2" y="9.6" width="3" height="5.2" rx="1" fill="url(#w-god-g)" stroke="#78350f" stroke-width=".6" transform="rotate(-34 13.7 12.2)"/>
+    <!-- 枪头：金面 + 白刃口 -->
+    <path d="M21.2 4.6 14 9 17 13z" fill="url(#w-god-g)" stroke="#fde68a" stroke-width=".9"/>
+    <path d="M20.4 5.4 16.2 8.4" stroke="#fffbeb" stroke-width=".9" stroke-linecap="round"/>
+    <!-- 枪尖星芒 -->
+    <path d="M20.8 2.2 21.35 3.55 22.7 4.1 21.35 4.65 20.8 6 20.25 4.65 18.9 4.1 20.25 3.55z" fill="#fffbeb"/>
+  </symbol>
+  <symbol id="w-gun-god" viewBox="0 0 24 24">
+    <!-- 握把 -->
+    <path d="M5 13 10 13 8 21 3.5 21z" fill="#78350f"/>
+    <!-- 鎏金机匣 + 亮边 -->
+    <rect x="2" y="8" width="15" height="5" rx="1.6" fill="url(#w-god-g)"/>
+    <rect x="2.6" y="8.5" width="13.8" height="1.1" rx=".55" fill="#fffbeb" opacity=".8"/>
+    <rect x="16" y="9.2" width="6" height="2.6" rx=".8" fill="#fde68a"/>
+    <!-- 能量核 -->
+    <circle cx="8.6" cy="10.6" r="2.5" fill="#fffbeb" opacity=".35"/>
+    <circle cx="8.6" cy="10.6" r="1.35" fill="#fffbeb"/>
+    <!-- 星芒 -->
+    <path d="M20.4 5.9 20.95 7.25 22.3 7.8 20.95 8.35 20.4 9.7 19.85 8.35 18.5 7.8 19.85 7.25z" fill="#fffbeb"/>
+  </symbol>
+  <symbol id="w-saber-god" viewBox="0 0 24 24">
+    <!-- 两把交叉的金色光剑：外层金光晕 + 金刃 + 暖白刃芯 -->
+    <path d="M7.2 16.8 20.4 3.6" stroke="#f59e0b" stroke-width="6.2" stroke-linecap="round" opacity=".26"/>
+    <path d="M7.2 16.8 20.4 3.6" stroke="#f59e0b" stroke-width="2.8" stroke-linecap="round"/>
+    <path d="M8.4 15.6 19.2 4.8" stroke="#fffbeb" stroke-width="1.1" stroke-linecap="round"/>
+    <path d="M3.6 20.4 7.6 16.4" stroke="#78350f" stroke-width="2.6" stroke-linecap="butt"/>
+    <path d="M16.8 16.8 3.6 3.6" stroke="#f59e0b" stroke-width="6.2" stroke-linecap="round" opacity=".26"/>
+    <path d="M16.8 16.8 3.6 3.6" stroke="#f59e0b" stroke-width="2.8" stroke-linecap="round"/>
+    <path d="M15.6 15.6 4.8 4.8" stroke="#fffbeb" stroke-width="1.1" stroke-linecap="round"/>
+    <path d="M20.4 20.4 16.4 16.4" stroke="#78350f" stroke-width="2.6" stroke-linecap="butt"/>
+    <!-- 交叉处星芒 -->
+    <path d="M12 9.4 12.6 11.4 14.6 12 12.6 12.6 12 14.6 11.4 12.6 9.4 12 11.4 11.4z" fill="#fffbeb"/>
   </symbol>
   <symbol id="w-plasma" viewBox="0 0 24 24">
     <!-- 后部镂空托框 -->
@@ -829,14 +998,15 @@
         </button>
         <button class="mode" data-mode="gods">
           <div class="mt"><i>✦</i>诸神模式</div>
-          <div class="md">加强版普通对战：双方血量近两倍，长枪化为神器「诸神·长枪」，敌人会读招、抓破绽、卡技能。</div>
-          <span class="mb">神器 · 诸神·长枪 · 三段冲刺 / 八连戳刺</span>
+          <div class="md">加强版普通对战：双方血量 300，九种武器任选，长枪、枪械、双光剑可选神器或原版形态；敌人会读招、抓破绽、卡技能。</div>
+          <span class="mb">神器 · 长枪 / 枪械 / 双光剑</span>
         </button>
       </div>
       <div class="hint">选择一个模式开始 · 战斗中按 Esc 可返回这里</div>
       <div class="menu-actions">
         <button class="back" id="settingsBtn">按键设置</button>
         <button class="back" id="padTestBtn">训练场（按键测试）</button>
+        <button class="back" id="landscapeBtn" hidden>↻ 横屏全屏</button>
       </div>
     </div>
 
