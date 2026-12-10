@@ -340,6 +340,7 @@
     background: linear-gradient(180deg, rgba(241, 245, 251, 0), #eef3fa 46%);
   }
   #configScreen .cfg-actions #configStartBtn { margin: 0; }
+  #configScreen .cfg-actions .cfg-sub-actions { display: flex; align-items: center; gap: 10px; }
   /* 地图挪进右侧空列：右列比左列矮一大截，放进来正好把两列拉平，页面也少一整块高度 */
   #configScreen .config-col .map-block {
     width: 100%; margin: 10px 0 0; padding: 8px 11px 9px;
@@ -353,6 +354,234 @@
   #configScreen.gods-mode #playerPicks .pick .wico { flex: 0 0 17px; width: 17px; height: 17px; margin-right: 5px; }
   /* 紧凑卡里金色底 + 金色图标已经足够区分神器，省掉 ✦ 给文字留出空间 */
   #configScreen.gods-mode #playerPicks .pick.god::after { content: none; }
+
+  /* ---------- 武器图鉴 ---------- */
+  /* 图鉴做成整屏面板：舞台按 16:9 撑高后页面本身会比视口高，
+     若仍用 absolute 贴舞台，底部返回按钮会被推到屏幕外 */
+  #codexScreen { position: fixed; inset: 0; z-index: 70; justify-content: flex-start; gap: 0; padding: 0; overflow: hidden; }
+  #codexScreen h2 { font-size: clamp(22px, 2.9vw, 31px); padding-bottom: 7px; }
+  #codexScreen .tag { font-size: 10px; letter-spacing: 1.6px; }
+  #codexScreen .cx-scroll {
+    flex: 1 1 auto; min-height: 0; width: 100%;
+    display: flex; flex-direction: column; align-items: center; gap: 9px;
+    padding: clamp(8px, 1.8vw, 18px) clamp(12px, 2.6vw, 28px) 8px;
+    overflow-y: auto; overscroll-behavior: contain;
+    /* 内容不满一屏时居中，超出时仍从顶部开始滚（safe 关键字兜住两端不可达的问题） */
+    justify-content: flex-start;
+    justify-content: safe center;
+    scrollbar-width: thin; scrollbar-color: rgba(148, 163, 184, .62) transparent;
+    scrollbar-gutter: stable;
+  }
+  #codexScreen .cx-scroll::-webkit-scrollbar { width: 8px; }
+  #codexScreen .cx-scroll::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, .4); border-radius: 4px; }
+  #codexScreen .cx-actions {
+    position: relative; z-index: 2; flex: none; width: 100%;
+    display: flex; justify-content: center; gap: 10px;
+    padding: 8px 16px calc(10px + env(safe-area-inset-bottom));
+    background: linear-gradient(180deg, rgba(241, 245, 251, 0), #eef3fa 46%);
+  }
+  #codexScreen .cx-actions .back { padding: 8px 20px; font-size: 12.5px; letter-spacing: 1px; }
+
+  /* 分册切换 */
+  #codexScreen .cx-tabs { display: flex; gap: 8px; }
+  #codexScreen .cx-tab {
+    padding: 7px 20px; border-radius: 999px; letter-spacing: 1.4px; font-size: 12.5px;
+    color: #5f6f86; background: #fff; border: 1px solid var(--line);
+    box-shadow: 0 4px 12px -10px rgba(16, 32, 56, .55);
+  }
+  #codexScreen .cx-tab b { margin-left: 5px; font-size: 10px; opacity: .7; }
+  #codexScreen .cx-tab:hover {
+    transform: none; background: #f8fafc; color: #334155; border-color: #cfd8e5;
+    box-shadow: 0 4px 12px -10px rgba(16, 32, 56, .55);
+  }
+  #codexScreen .cx-tab.on {
+    color: #fff; background: linear-gradient(180deg, #334155, #1b2433); border-color: #1b2433;
+    box-shadow: 0 10px 22px -14px rgba(16, 32, 56, .8);
+  }
+  #codexScreen .cx-tab[data-codex="gods"].on {
+    color: #fff8e6; background: linear-gradient(180deg, #b45309, #7c2d12); border-color: #7c2d12;
+    box-shadow: 0 10px 22px -14px rgba(120, 53, 15, .85);
+  }
+
+  /* 武器选择条：一行小按钮，点谁看谁 */
+  #codexScreen .cx-picks {
+    display: flex; flex-wrap: wrap; justify-content: center; gap: 7px;
+    width: 100%; max-width: 860px;
+  }
+  #codexScreen .cx-pick {
+    display: flex; flex-direction: column; align-items: center; gap: 3px;
+    min-width: 64px; padding: 7px 10px 6px; border-radius: 11px;
+    color: #5f6f86; background: #fff; border: 1px solid var(--line);
+    box-shadow: 0 4px 12px -12px rgba(16, 32, 56, .5);
+    font-size: 10.5px; font-weight: 800; letter-spacing: 0;
+    transition: transform .14s ease, border-color .14s ease, background .14s ease, color .14s ease;
+  }
+  #codexScreen .cx-pick .wico { width: 24px; height: 24px; overflow: visible; }
+  #codexScreen .cx-pick:hover {
+    transform: translateY(-2px); background: #f8fafc; border-color: #cfd8e5; color: #334155;
+    box-shadow: 0 8px 16px -14px rgba(16, 32, 56, .55);
+  }
+  #codexScreen .cx-pick.on {
+    color: #fff; background: linear-gradient(180deg, #334155, #1b2433); border-color: #1b2433;
+    box-shadow: 0 10px 20px -14px rgba(16, 32, 56, .8);
+  }
+  #codexScreen .cx-pick.god .wico { filter: drop-shadow(0 0 3px rgba(245, 158, 11, .5)); }
+  #codexScreen .cx-pick.god.on {
+    color: #fff8e6; background: linear-gradient(180deg, #b45309, #7c2d12); border-color: #7c2d12;
+    box-shadow: 0 10px 20px -14px rgba(120, 53, 15, .85);
+  }
+  .cx-pos { margin-top: -2px; text-align: center; font-size: 10px; letter-spacing: 1.6px; color: #aab6c8; }
+
+  /* 单张信息卡：左边数值条、右边文字说明，宽屏铺开两栏 */
+  #codexScreen .cx-single { width: 100%; max-width: 1040px; }
+  #codexScreen .cx-card {
+    text-align: left; padding: 18px 22px 15px;
+    background: rgba(255, 255, 255, .95); border: 1px solid var(--line); border-radius: 18px;
+    box-shadow: 0 18px 40px -30px rgba(16, 32, 56, .6);
+  }
+  .cx-body {
+    display: grid; grid-template-columns: minmax(0, 340px) minmax(0, 1fr);
+    gap: 0 26px; margin-top: 15px; align-items: start;
+  }
+  .cx-info { border-left: 1px solid #eef2f8; padding-left: 24px; }
+  .cx-foot {
+    margin-top: 13px; padding-top: 10px; border-top: 1px solid #eef2f8;
+    font-size: 10.5px; line-height: 1.65; color: #a4b1c4;
+  }
+
+  #codexScreen .cx-card.god {
+    background: linear-gradient(155deg, #fffdf4, #fdf5e0); border-color: #efe0b5;
+    box-shadow: 0 10px 26px -20px rgba(180, 83, 9, .55);
+  }
+  #codexScreen .cx-card.god .cx-big { color: #92400e; }
+  .cx-top { display: flex; align-items: center; gap: 13px; }
+  .cx-ico {
+    flex: 0 0 54px; width: 54px; height: 54px; padding: 9px; border-radius: 15px;
+    background: linear-gradient(145deg, #f9fbfe, #eaf0f8);
+    box-shadow: inset 0 0 0 1px rgba(100, 116, 139, .13);
+  }
+  .cx-ico .wico { display: block; width: 100%; height: 100%; overflow: visible; }
+  .cx-card.god .cx-ico {
+    background: linear-gradient(145deg, #fffbeb, #fdefc9);
+    box-shadow: inset 0 0 0 1px rgba(180, 83, 9, .25), 0 0 16px rgba(245, 158, 11, .3);
+  }
+  .cx-card.god .cx-ico .wico { filter: drop-shadow(0 0 3px rgba(245, 158, 11, .45)); }
+  .cx-head { min-width: 0; flex: 1 1 auto; }
+  .cx-big { font-size: 22px; font-weight: 900; letter-spacing: .5px; color: #1e293b; line-height: 1.2; }
+  .cx-sub { margin-top: 4px; font-size: 11px; color: #94a3b8; letter-spacing: 1px; }
+  /* 分类标签挪到标题行右侧，卡片顶部因此只占一行 */
+  .cx-chips { display: flex; gap: 5px; flex-wrap: wrap; justify-content: flex-end; margin: 0; flex: 0 0 auto; }
+  .cx-chip {
+    padding: 3px 9px; border-radius: 999px; font-size: 10px; font-weight: 900; letter-spacing: .8px;
+    border: 1px solid; white-space: nowrap;
+  }
+  .cx-chip.melee { color: #b4342d; background: #fff2f0; border-color: #ffdcd7; }
+  .cx-chip.mid { color: #0e7490; background: #effbfd; border-color: #d5f0f5; }
+  .cx-chip.ranged { color: #4338ca; background: #eef2ff; border-color: #e0e7ff; }
+  .cx-chip.light { color: #15803d; background: #f0fdf4; border-color: #dcfce7; }
+  .cx-chip.heavy { color: #9a3412; background: #fff7ed; border-color: #fed7aa; }
+  .cx-chip.god { color: #92400e; background: #fffbeb; border-color: #fde68a; }
+
+  /* 数值条 */
+  .cx-stats { display: grid; gap: 7px; align-content: start; }
+  .cx-stat { display: grid; grid-template-columns: 40px 1fr 78px; align-items: center; gap: 9px; }
+  .cx-stat em { font-style: normal; font-size: 10.5px; letter-spacing: 1px; color: #97a5b8; }
+  .cx-bar { height: 8px; border-radius: 4px; background: #eef2f8; overflow: hidden; }
+  .cx-bar i {
+    display: block; height: 100%; border-radius: 4px;
+    background: linear-gradient(90deg, #e0453c, #f59e0b);
+  }
+  .cx-card.god .cx-bar i { background: linear-gradient(90deg, #d97706, #fcd34d); }
+  .cx-stat b { text-align: right; font-size: 12px; font-weight: 800; color: #243449; font-variant-numeric: tabular-nums; }
+
+  /* 六边形战力图：贴在数值条下方，与六条数值条同轴 */
+  .cx-left { min-width: 0; }
+  .cx-radar-box { margin-top: 12px; }
+  .cx-radar-cap { margin-top: 3px; text-align: center; font-size: 10px; color: #a9b6c8; letter-spacing: .2px; }
+  .cx-radar { display: block; width: 100%; max-width: 236px; margin: 0 auto; overflow: visible; }
+  .cx-radar .rd-ring { fill: none; stroke: #e9eff8; stroke-width: 1; }
+  .cx-radar .rd-ring.rd-outer { stroke: #d7e0ed; }
+  .cx-radar .rd-spoke { stroke: #eef2f9; stroke-width: 1; }
+  .cx-radar .rd-shape {
+    fill: rgba(224, 69, 60, .15); stroke: #e0453c; stroke-width: 1.9;
+    stroke-linejoin: round; stroke-linecap: round;
+  }
+  .cx-radar .rd-dot { fill: #fff; stroke: #e0453c; stroke-width: 1.8; }
+  .cx-radar .rd-label { font-size: 9.5px; font-weight: 900; fill: #9aa8bb; letter-spacing: .5px; }
+  .cx-card.god .cx-radar .rd-shape { fill: rgba(217, 119, 6, .17); stroke: #d97706; }
+  .cx-card.god .cx-radar .rd-dot { stroke: #d97706; }
+  .cx-card.god .cx-radar .rd-label { fill: #b08a54; }
+
+  /* 说明行 */
+  .cx-row { display: flex; gap: 9px; padding-top: 8px; border-top: 1px dashed #e8eef7; font-size: 12px; line-height: 1.65; }
+  .cx-row + .cx-row { margin-top: 7px; }
+  .cx-info .cx-row:first-child { border-top: 0; padding-top: 0; }
+  .cx-row > em {
+    flex: 0 0 48px; font-style: normal; font-size: 10px; font-weight: 900; letter-spacing: 1px;
+    color: #97a5b8; padding-top: 3px;
+  }
+  .cx-row > div { min-width: 0; color: #3d4a5e; }
+  /* 优势 / 短板：标签染色，一眼分出取舍 */
+  .cx-row.cx-detail { font-size: 11.5px; padding-top: 7px; }
+  .cx-row.cx-detail.pro > em { color: #15803d; }
+  .cx-row.cx-detail.con > em { color: #b45309; }
+  .cx-row.cx-detail.pro > div { color: #47615a; }
+  .cx-row.cx-detail.con > div { color: #6a5546; }
+  .cx-skill { margin-bottom: 4px; }
+  .cx-skill:last-child { margin-bottom: 0; }
+  .cx-skill b { color: #1e293b; font-weight: 800; }
+  .cx-skill .cd {
+    display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 4px;
+    font-size: 10px; font-weight: 800;
+    color: #b45309; background: #fffbeb; border: 1px solid #fde68a;
+  }
+  .cx-card.god .cx-skill .cd { color: #92400e; background: #fef9e7; border-color: #f3d88b; }
+  .cx-skill span { display: block; color: #6b7a90; font-size: 11.5px; }
+  .cx-note { margin-top: 3px; font-size: 10px; color: #a4b1c4; letter-spacing: .2px; }
+  .cx-tip {
+    width: 100%; max-width: 1100px; margin-top: 2px;
+    font-size: 10.5px; line-height: 1.6; color: #94a3b8; text-align: center;
+  }
+  @media (max-width: 760px) {
+    #codexScreen .cx-single { max-width: 100%; }
+    #codexScreen .cx-pick { min-width: 54px; font-size: 9.5px; padding: 5px 7px 4px; }
+    .cx-body { grid-template-columns: 1fr; gap: 10px; }
+    .cx-info .cx-row:first-child { border-top: 1px dashed #e8eef7; padding-top: 8px; }
+    #codexScreen .cx-big { font-size: 18px; }
+    .cx-radar { max-width: 208px; }
+  }
+  /* 横屏只有三百多高：标题与说明收起，卡片压紧排，尽量一屏看完整 */
+  @media (orientation: landscape) and (max-height: 560px) {
+    #codexScreen h2, #codexScreen .tag, #codexScreen .cx-tip, #codexScreen .cx-foot { display: none; }
+    #codexScreen .cx-scroll { gap: 6px; padding: 10px 12px 4px; justify-content: safe center; }
+    #codexScreen .cx-tabs { gap: 6px; }
+    #codexScreen .cx-tab { padding: 5px 15px; font-size: 11.5px; }
+    #codexScreen .cx-pick { min-width: 54px; padding: 4px 7px 3px; font-size: 9.5px; gap: 1px; }
+    #codexScreen .cx-pick .wico { width: 19px; height: 19px; }
+    #codexScreen .cx-pos { margin-top: -2px; font-size: 9px; }
+    #codexScreen .cx-single { max-width: 100%; }
+    #codexScreen .cx-card { padding: 12px 16px 11px; border-radius: 14px; }
+    #codexScreen .cx-ico { flex: 0 0 42px; width: 42px; height: 42px; padding: 7px; border-radius: 12px; }
+    #codexScreen .cx-big { font-size: 17px; }
+    /* 横屏高度不够：数值条 / 战力图 / 文字说明拆成三栏并排，一屏看完不滚动 */
+    .cx-body { margin-top: 10px; grid-template-columns: minmax(0, 202px) 148px minmax(0, 1fr); gap: 0 14px; }
+    .cx-left { display: contents; }
+    .cx-info { padding-left: 14px; }
+    .cx-stats { gap: 3px; }
+    .cx-stat { gap: 7px; grid-template-columns: 36px 1fr 64px; }
+    .cx-bar { height: 6px; }
+    .cx-stat b { font-size: 10.5px; }
+    /* 三百多高塞不下五段长文：优势 / 短板在横屏收起，转竖屏看全文 */
+    .cx-row.cx-detail { display: none; }
+    .cx-row { font-size: 10.5px; padding-top: 5px; line-height: 1.5; }
+    .cx-row + .cx-row { margin-top: 4px; }
+    .cx-skill span { font-size: 10.5px; }
+    .cx-radar-box { margin-top: 0; align-self: center; display: flex; flex-direction: column; }
+    .cx-radar { max-width: 148px; }
+    .cx-radar-cap { display: none; }
+    #codexScreen .cx-actions { padding: 4px 12px calc(6px + env(safe-area-inset-bottom)); }
+    #codexScreen .cx-actions .back { padding: 6px 14px; font-size: 11px; }
+  }
 
   /* ---------- 阵容位置 / 逐个角色武器 ---------- */
   .roster-sub {
@@ -932,6 +1161,17 @@
     <path d="M20.4 20.4 16.4 16.4" stroke="#1e293b" stroke-width="2.6" stroke-linecap="butt"/>
   </symbol>
   <!-- 神器图标：造型沿用普通版剪影，整体换鎏金 + 星芒，一眼区分「诸神·」 -->
+  <symbol id="w-sword-god" viewBox="0 0 24 24">
+    <!-- 深色握把 -->
+    <rect x="1.5" y="10.6" width="6" height="2.8" rx="1" fill="#78350f"/>
+    <!-- 鎏金护手 -->
+    <rect x="6.6" y="4.5" width="2.4" height="15" rx="1" fill="url(#w-god-g)" stroke="#78350f" stroke-width=".5"/>
+    <!-- 剑身：金面 + 白刃口 -->
+    <path d="M9 10.4 18 10.8 22 12 18 13.2 9 13.6z" fill="url(#w-god-g)" stroke="#fde68a" stroke-width=".7"/>
+    <path d="M9.4 11.2 19 11.6 21.2 12" stroke="#fffbeb" stroke-width=".9" stroke-linecap="round"/>
+    <!-- 剑尖星芒 -->
+    <path d="M19.6 3 20.15 4.35 21.5 4.9 20.15 5.45 19.6 6.8 19.05 5.45 17.7 4.9 19.05 4.35z" fill="#fffbeb"/>
+  </symbol>
   <symbol id="w-spear-god" viewBox="0 0 24 24">
     <!-- 金漆杆 + 亮芯 -->
     <path d="M2 19 15 10" fill="none" stroke="#92400e" stroke-width="3.2" stroke-linecap="round"/>
@@ -1044,15 +1284,34 @@
         </button>
         <button class="mode" data-mode="gods">
           <div class="mt"><i>✦</i>诸神模式</div>
-          <div class="md">加强版普通对战：双方血量 300，九种武器任选，长枪、枪械、双光剑可选神器或原版形态；敌人会读招、抓破绽、卡技能。</div>
-          <span class="mb">神器 · 长枪 / 枪械 / 双光剑</span>
+          <div class="md">加强版普通对战：双方血量 300，九种武器任选，长剑、长枪、枪械、双光剑可选神器或原版形态；敌人会读招、抓破绽、卡技能。</div>
+          <span class="mb">神器 · 长剑 / 长枪 / 枪械 / 双光剑</span>
         </button>
       </div>
       <div class="hint">选择一个模式开始 · 战斗中按 Esc 可返回这里</div>
       <div class="menu-actions">
+        <button class="back" id="codexBtn">武器图鉴</button>
         <button class="back" id="settingsBtn">按键设置</button>
         <button class="back" id="padTestBtn">训练场（按键测试）</button>
         <button class="back" id="landscapeBtn" hidden>↻ 横屏全屏</button>
+      </div>
+    </div>
+
+    <div class="overlay hidden" id="codexScreen">
+      <div class="cx-scroll">
+        <h2>武器<em>图鉴</em></h2>
+        <div class="tag">分类 · 伤害 · 射程 · 攻速 · 攻击方式 · 技能</div>
+        <div class="cx-tabs">
+          <button class="cx-tab on" data-codex="normal">普通武器<b>9</b></button>
+          <button class="cx-tab" data-codex="gods">诸神武器<b>4</b></button>
+        </div>
+        <div class="cx-picks" id="codexPicks"></div>
+        <div class="cx-pos" id="codexPos"></div>
+        <div class="cx-single"><div id="codexCard"></div></div>
+        <div class="cx-tip" id="codexTip"></div>
+      </div>
+      <div class="cx-actions">
+        <button class="back" id="codexBackBtn">← 返回主菜单</button>
       </div>
     </div>
 
@@ -1122,7 +1381,10 @@
       </div>
       <div class="cfg-actions">
         <button id="configStartBtn">开始游戏</button>
-        <button class="back" id="configBackBtn">← 返回模式选择</button>
+        <div class="cfg-sub-actions">
+          <button class="back" id="configCodexBtn">武器图鉴</button>
+          <button class="back" id="configBackBtn">← 返回模式选择</button>
+        </div>
       </div>
     </div>
 
